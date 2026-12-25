@@ -7,3 +7,5 @@ Cargo.lock.bak
 # interop host (.NET)
 bin/
 obj/
+# Cargo binaries are source, not build output.
+!crates/*/src/bin/

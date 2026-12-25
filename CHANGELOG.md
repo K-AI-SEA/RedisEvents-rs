@@ -12,6 +12,14 @@ and the crates follow [Semantic Versioning](https://semver.org/).
 - `StreamAdmin::train_dictionary`; dictionaries in `<prefix>zd:{topic}`.
 - Breaking: `TopicOptions` and `EntryFields` have new fields (`compression`, `compressed`).
 
+### Added: `redisevents-train`, and measuring a dictionary without installing it
+
+- `StreamAdmin::measure_dictionary`, and the `redisevents-train` binary (`--dry-run`) over it and `train_dictionary`.
+
+### Fixed: dictionary sampling timed out over a slow link
+
+- The sampled entries are read 500 at a time, not in one reply.
+
 ### Fixed: StackExchange.Redis command-map entries in a connection string
 
 - `connection::stackexchange::to_redis_url` now ignores `$COMMAND=` / `$COMMAND=NEWNAME` options (e.g. `$SELECT=`,

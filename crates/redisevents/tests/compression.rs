@@ -237,3 +237,34 @@ async fn too_few_samples_change_nothing() {
         .expect_err("too few");
     assert!(matches!(err, Error::InvalidArgument(_)));
 }
+
+#[tokio::test]
+async fn measuring_reports_the_gain_and_installs_nothing() {
+    let redis = require_redis!();
+    let topic = redis.new_topic("zstd-measure");
+    let bodies: Vec<Bytes> = (0..1200).map(json).collect();
+    publisher(redis, &topic, zstd(1))
+        .await
+        .publish_batch("k", &bodies, MESSAGE_TYPE, &PublishOptions::new())
+        .await
+        .expect("seed");
+
+    let admin = StreamAdmin::new(redis.connect().await, redis.keys());
+    let layout = admin.read_topic_layout(&topic).await.expect("layout");
+    let report = admin
+        .measure_dictionary(&topic, &layout, &TrainOptions::default())
+        .await
+        .expect("measure");
+
+    assert_eq!(report.samples, 1200, "read over more than one page");
+    assert!(
+        !report.installed && report.ratio < report.current_ratio,
+        "{report:?}"
+    );
+    let exists: bool = redis::cmd("EXISTS")
+        .arg(redis.keys().dictionaries(&topic))
+        .query_async(&mut redis.connect().await.shared())
+        .await
+        .expect("exists");
+    assert!(!exists);
+}

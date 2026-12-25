@@ -560,6 +560,14 @@ let report = StreamAdmin::new(conn, Keys::from_env())
     .await?;
 ```
 
+Or from the command line, with `--dry-run` to see the gain before anything changes. It reads
+`STREAMS_KEY_PREFIX` and `STREAMS_HASH_TAG` as the services do:
+
+```sh
+cargo install --git https://github.com/K-AI-SEA/RedisEvents-rs redisevents --bin redisevents-train
+redisevents-train --url redis://127.0.0.1:6379 --topic feed.prices --dry-run
+```
+
 Retrain after a schema change. Dictionaries live in `zd:{topic}` and are never deleted by the library:
 delete the key only together with the topic's streams, and restart its writers. A dictionary holds
 fragments of real messages. State streams are never compressed. See `WIRE.md` section 14 for rollback.
