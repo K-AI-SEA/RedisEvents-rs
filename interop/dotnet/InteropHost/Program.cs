@@ -56,7 +56,7 @@ internal sealed class Args
             var a = argv[i];
             if (!a.StartsWith("--", StringComparison.Ordinal)) throw new CliException($"unexpected argument '{a}'");
             var name = a[2..];
-            if (name is "batch" or "buffered" or "seq" or "no-warmup" or "wedge" or "if-key-absent") { flags.Add(name); continue; }
+            if (name is "batch" or "buffered" or "seq" or "no-warmup" or "wedge" or "if-key-absent" or "compress") { flags.Add(name); continue; }
             if (i + 1 >= argv.Length) throw new CliException($"--{name} needs a value");
             if (!values.TryGetValue(name, out var list)) values[name] = list = [];
             list.Add(argv[++i]);
@@ -91,6 +91,7 @@ internal static class Cli
             "positions" => await Positions(a),
             "admin-reset" => await AdminReset(a),
             "meta" => await Meta(a),
+            "train-dictionary" => await TrainDictionary(a),
             "publish-typed" => await PublishTyped(a),
             "consume-typed" => await ConsumeTyped(a),
             "outbox" => await GuardedOutbox(a),
@@ -176,6 +177,18 @@ internal static class Cli
         var opts = new PublishOptions(a.Opt("correlation"), headers.Count > 0 ? headers : null);
 
         var builder = NewBuilder(a, topic, a.Int("partitions", 1), null);
+        // Set by configuration, and probed by reflection, so this still builds against a RedisEvents without it.
+        if (a.Flag("compress"))
+        {
+            if (typeof(TopicOptions).GetProperty("Compression") is null)
+            {
+                Emit(new() { ["event"] = "not_implemented", ["what"] = "TopicOptions.Compression" });
+                return 3;
+            }
+
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { [$"Streams:Topics:{topic}:Compression"] = "Zstd" });
+        }
+
         builder.AddStreamPublisher(topic, buffered);
         using var host = builder.Build();
         await host.StartAsync();
@@ -511,6 +524,29 @@ internal static class Cli
             ["event"] = "reset",
             ["targets"] = res.Select(r => new Dictionary<string, object> { ["partition"] = r.Partition, ["id"] = r.Target.ToString() }).ToList(),
         });
+        return 0;
+    }
+
+    private static async Task<int> TrainDictionary(Args a)
+    {
+        var assembly = typeof(StreamAdmin).Assembly;
+        var optionsType = assembly.GetType("RedisEvents.Admin.DictionaryTrainingOptions");
+        var train = typeof(StreamAdmin).GetMethod("TrainDictionaryAsync");
+        if (optionsType is null || train is null)
+        {
+            Emit(new() { ["event"] = "not_implemented", ["what"] = "StreamAdmin.TrainDictionaryAsync" });
+            return 3;
+        }
+
+        var training = Activator.CreateInstance(optionsType)!;
+        optionsType.GetProperty("MaxSize")!.SetValue(training, 4096);
+        using var redis = (ConnectionMultiplexer)await Connect(a);
+        var task = (Task)train.Invoke(
+            null, [redis, a.Req("topic"), new TopicOptions { Partitions = a.Int("partitions", 1) }, training, CancellationToken.None])!;
+        await task;
+        var report = task.GetType().GetProperty("Result")!.GetValue(task)!;
+        object Read(string name) => report.GetType().GetProperty(name)!.GetValue(report)!;
+        Emit(new() { ["event"] = "trained", ["dictionaryId"] = Read("DictionaryId"), ["installed"] = Read("Installed") });
         return 0;
     }
 
