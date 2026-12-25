@@ -9,8 +9,10 @@ use super::{HeaderBlock, StreamId, StreamMsg};
 use crate::config::TrimMode;
 use crate::error::{Error, Result};
 
-/// The codec version this build reads and writes, recorded once in `m:{topic}` field `v`.
+/// The codec version of a topic whose entries are all plain, recorded in `m:{topic}` field `v`.
 pub const CODEC_VERSION: u32 = 1;
+/// The codec version of a topic that may hold compressed entries (`z`). This build reads both.
+pub const CODEC_VERSION_COMPRESSED: u32 = 2;
 
 /// Field names. One byte each.
 pub mod fields {
@@ -26,6 +28,8 @@ pub mod fields {
     pub const TRACE_PARENT: &str = "p";
     /// Packed headers. Optional.
     pub const HEADERS: &str = "h";
+    /// How `b` is compressed. Optional.
+    pub const COMPRESSION: &str = "z";
 }
 
 /// The fields of one entry to write.
@@ -45,10 +49,12 @@ pub struct EntryFields<'a> {
     /// Packed headers (`h`); omitted when empty. Packing (and its caps) happens before this point,
     /// once per publish call, not once per entry.
     pub headers: &'a HeaderBlock,
+    /// `true` when `body` is a zstd frame (`z`).
+    pub compressed: bool,
 }
 
 impl EntryFields<'_> {
-    /// Appends `field value …` in the canonical order `b t k c p h` to `cmd`, which the caller has
+    /// Appends `field value …` in the canonical order `b t k c p h z` to `cmd`, which the caller has
     /// already started as `XADD <key> [trim args] *`.
     pub fn write_to(&self, cmd: &mut redis::Cmd) {
         cmd.arg(fields::BODY).arg(self.body);
@@ -65,6 +71,9 @@ impl EntryFields<'_> {
         if !self.headers.is_empty() {
             let packed: &[u8] = self.headers.packed();
             cmd.arg(fields::HEADERS).arg(packed);
+        }
+        if self.compressed {
+            cmd.arg(fields::COMPRESSION).arg(crate::compression::ZSTD);
         }
     }
 }
@@ -87,6 +96,9 @@ impl EntryFields<'_> {
         if !self.headers.is_empty() {
             n += 2;
         }
+        if self.compressed {
+            n += 2;
+        }
         n
     }
 
@@ -106,21 +118,46 @@ impl EntryFields<'_> {
             } else {
                 1 + self.headers.packed().len()
             }
+            + if self.compressed {
+                1 + crate::compression::ZSTD.len()
+            } else {
+                0
+            }
     }
 }
 
 /// Decodes one entry's field/value pairs into a [`StreamMsg`]. Unknown fields are ignored; a missing
 /// `t`, `k` or `c` decodes as empty.
 ///
-/// `codec_version` is the topic's `v`; anything but [`CODEC_VERSION`] is refused.
+/// `codec_version` is the topic's `v`; see [`ensure_supported_version`]. A compressed body is
+/// expanded, unless it needs a dictionary: use [`decode_with`] for that.
 ///
 /// # Errors
-/// `Error::Transport` for an unsupported codec version.
+/// `Error::Transport` for an unsupported codec version, an unknown `z`, a corrupt frame or a missing
+/// dictionary.
 pub fn decode<N, I>(
     id: StreamId,
     partition: u32,
     fields: I,
     codec_version: u32,
+) -> Result<StreamMsg>
+where
+    N: AsRef<[u8]>,
+    I: IntoIterator<Item = (N, Bytes)>,
+{
+    decode_with(id, partition, fields, codec_version, |_| None)
+}
+
+/// [`decode`], looking dictionaries up by id in `dictionary`.
+///
+/// # Errors
+/// As [`decode`].
+pub fn decode_with<N, I>(
+    id: StreamId,
+    partition: u32,
+    fields: I,
+    codec_version: u32,
+    dictionary: impl Fn(u32) -> Option<std::sync::Arc<crate::compression::Dictionary>>,
 ) -> Result<StreamMsg>
 where
     N: AsRef<[u8]>,
@@ -133,6 +170,7 @@ where
     let mut correlation_id = String::new();
     let mut trace_parent = None;
     let mut headers = HeaderBlock::empty();
+    let mut compression = None;
     for (name, value) in fields {
         // Unknown names fall through: fields are additive within a codec version.
         match name.as_ref() {
@@ -142,8 +180,27 @@ where
             b"c" => correlation_id = lossy(&value),
             b"p" => trace_parent = Some(lossy(&value)),
             b"h" => headers = HeaderBlock::from_packed(value),
+            b"z" => compression = Some(value),
             _ => {}
         }
+    }
+    if let Some(z) = compression {
+        // Never skipped: a body this build cannot expand is not an empty or a bad message.
+        if z.as_ref() != crate::compression::ZSTD.as_bytes() {
+            return Err(Error::transport(format!(
+                "Entry {id} is compressed with '{}', which this build does not understand; upgrade the service.",
+                lossy(&z)
+            )));
+        }
+        let held = match crate::compression::frame_dictionary_id(&body) {
+            Some(wanted) => Some(dictionary(wanted).ok_or_else(|| {
+                Error::transport(format!(
+                    "Entry {id} needs compression dictionary {wanted}, which is not loaded."
+                ))
+            })?),
+            None => None,
+        };
+        body = crate::compression::decompress(&body, held.as_deref())?;
     }
     Ok(StreamMsg::new(id, partition, msg_type, body)
         .with_partition_key(partition_key)
@@ -157,11 +214,11 @@ where
 /// # Errors
 /// `Error::Transport` naming the version and the `m:{topic}` field.
 pub fn ensure_supported_version(codec_version: u32) -> Result<()> {
-    if codec_version == CODEC_VERSION {
+    if codec_version == CODEC_VERSION || codec_version == CODEC_VERSION_COMPRESSED {
         Ok(())
     } else {
         Err(Error::transport(format!(
-            "Stream entries are stamped with codec version {codec_version}, but this build only understands version {CODEC_VERSION}. Refusing to decode rather than mis-parse the entry; upgrade the service or check the 'v' field of the topic's m:{{topic}} hash."
+            "Stream entries are stamped with codec version {codec_version}, but this build only understands versions {CODEC_VERSION} and {CODEC_VERSION_COMPRESSED}. Refusing to decode rather than mis-parse the entry; upgrade the service or check the 'v' field of the topic's m:{{topic}} hash."
         )))
     }
 }

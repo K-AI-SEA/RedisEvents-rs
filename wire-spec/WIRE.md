@@ -44,6 +44,7 @@ slot.
 | Positions meta | `<prefix>p:{<topic>}:<consumer>:meta` | hash |
 | Ownership / leases | `<prefix>o:{<topic>}:<consumer>` | hash |
 | Topic meta | `<prefix>m:{<topic>}` | hash |
+| Compression dictionaries (§14) | `<prefix>zd:{<topic>}` | hash |
 | State stream | `<prefix>{<topic>}:state:<name>` | stream |
 | Event-sourced aggregate | state stream with `<name>` = `es:<Aggregate>:<id>` | stream |
 | View | `<prefix>{<topic>}:view:<owner>:<viewName>` | hash |
@@ -61,7 +62,7 @@ slot.
 | Field | Value |
 | --- | --- |
 | `partitions` | partition count, decimal |
-| `v` | codec version, `1` |
+| `v` | codec version, `1`; `2` once a writer compresses the topic (§14) |
 | `createdUtc` | ISO-8601 round-trip (§10) |
 | `maxLen` | approximate `MAXLEN` used when trimming, decimal |
 
@@ -79,12 +80,13 @@ Field names are one byte:
 
 | Field | Meaning | Presence |
 | --- | --- | --- |
-| `b` | body, the publisher's bytes verbatim | always |
+| `b` | body: the publisher's bytes verbatim, or a zstd frame of them when `z` is set | always |
 | `t` | message type string | always |
 | `k` | partition key, UTF-8, may be empty | always on a topic entry; never on a state entry |
 | `c` | correlation id | optional |
 | `p` | W3C `traceparent` | optional |
 | `h` | packed headers (§5) | optional |
+| `z` | compression of `b`: `zstd` (§14) | optional |
 
 Rules:
 - A writer MUST omit an optional field that has no value, rather than write it empty.
@@ -280,3 +282,39 @@ These do not affect entry decoding, but both sides must agree on them for typed 
 A change to anything above is a codec change. It needs a spec PR with updated golden vectors
 (`vectors/`) landed in **both** repositories before either side releases. A change that is not
 additive bumps `v`.
+
+## 14. Body compression
+*Source: `Wire/Compression.cs`*
+
+Codec version 2. Opt-in per topic, set on the writer; readers need no configuration.
+
+### Entry
+- `z` = `zstd`: `b` is exactly one zstd frame whose header declares the content size. Absent: `b` is the
+  publisher's bytes. A reader MUST NOT detect compression from the bytes of `b`.
+- A reader MUST refuse a frame that declares no content size or more than 16 MiB.
+- An unknown `z` value, a frame that cannot be expanded, or a dictionary that is not there MUST leave the
+  entry unconsumed (the partition blocks). It is never skipped.
+- A writer writes a body plain (no `z`) when it is under 128 bytes, over 16 MiB, or would not get smaller.
+  Level 3. State entries are never compressed.
+
+### Version
+A writer with compression on MUST set `v` of `m:{topic}` to `2` (`HSET`) before its first compressed
+`XADD`, and again at each dictionary refresh. Readers of this spec accept `1` and `2`; an older library
+refuses the topic at startup. Upgrade every reader and writer of a topic before turning compression on:
+a process that is already running is not re-checked. Rollback: turn compression off, wait until trimming
+has removed every `z` entry, set `v` back to `1` by hand.
+
+### Dictionaries
+`zd:{topic}` is a hash on the topic's store: field `<dictId>` (decimal) holds the dictionary bytes,
+field `current` the id writers use. The frame header's dictionary id names the dictionary (absent or 0:
+none). The library never deletes one.
+
+- A writer reads `current` before its first compressed write and every 60 s. No `current`, or one whose
+  dictionary is missing, means plain zstd. A failed refresh keeps the last one.
+- A reader caches by id and fetches an unknown id before delivering the batch.
+- Training is run by a person: sample the newest entries of every partition, train on half, measure on the
+  other half against the current dictionary (or none), and install only if smaller: `HSETNX` the id (refuse
+  if it holds other bytes), then `HSET current`.
+
+`vectors/zstd.json` holds frames every implementation MUST expand. Frame bytes may differ between zstd
+builds, so writers are not checked byte for byte.

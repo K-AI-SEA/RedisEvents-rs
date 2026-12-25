@@ -24,6 +24,7 @@ use super::erased::{FlusherDyn, ReadSource, RunnerFactory, StoreDyn, StoreHolder
 use crate::admin::health;
 use crate::admin::health::monitor::{self, PartitionMonitor, StreamLagSampler, Thresholds};
 use crate::admin::meta::ensure_topic_meta;
+use crate::compression::DictionaryCache;
 use crate::config::instance::InstanceIdentity;
 use crate::config::{
     ConsumerOptions, DeliveryMode, InstanceMode, PersistMode, ReadMode, StreamOptions,
@@ -417,6 +418,7 @@ async fn start_consumer(
             name,
             partitions,
             codec_version,
+            dictionaries: DictionaryCache::new(conn, keys, &topic),
             lease,
             instance_id,
             runner,
@@ -482,6 +484,7 @@ struct Ctx {
     name: String,
     partitions: u32,
     codec_version: u32,
+    dictionaries: DictionaryCache,
     lease: bool,
     instance_id: uuid::Uuid,
     runner: Arc<dyn RunnerFactory>,
@@ -717,7 +720,8 @@ impl Ctx {
                         self.options.max_idle_delay_ms,
                         self.codec_version,
                     )?,
-                };
+                }
+                .with_dictionaries(self.dictionaries.clone());
                 let mut slots = Vec::with_capacity(partitions.len());
                 for &p in &partitions {
                     let stop = PartitionStop::new(&token);
@@ -819,7 +823,8 @@ impl Ctx {
                     settings,
                 ),
                 ReadMode::Poll => WorkQueueFetch::poll(&self.conn, group, settings),
-            };
+            }
+            .map(|f| f.with_dictionaries(self.dictionaries.clone()));
             let mut fetch = match fetch {
                 Ok(f) => f,
                 Err(e) => {

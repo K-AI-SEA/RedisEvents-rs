@@ -5,6 +5,7 @@
 mod readme_doctests {}
 
 pub mod admin;
+pub mod compression;
 pub mod config;
 pub mod connection;
 pub mod consumer;

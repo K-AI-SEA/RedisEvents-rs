@@ -57,6 +57,7 @@ fn fields_with<'a>(
         correlation_id: None,
         trace_parent: None,
         headers,
+        compressed: false,
     }
 }
 
@@ -220,6 +221,7 @@ fn entry_codec_encode_decode_round_trips_every_field() {
         correlation_id: Some("corr-99"),
         trace_parent: Some(TRACE_PARENT),
         headers: &headers,
+        compressed: false,
     };
 
     let id = StreamId::new(1_726_000_000_000, 7);
@@ -287,6 +289,7 @@ fn entry_codec_encode_state_with_metadata_never_writes_partition_key() {
         correlation_id: Some("corr-7"),
         trace_parent: Some(TRACE_PARENT),
         headers: &headers,
+        compressed: false,
     };
 
     let pairs = written(&fields);
@@ -554,15 +557,15 @@ fn entry_codec_decode_unknown_codec_version_throws() {
         .into_iter()
         .map(|(n, v)| (n, Bytes::from(v)));
 
-    let result = decode(StreamId::MIN, 0, stored, 2);
+    let result = decode(StreamId::MIN, 0, stored, 3);
 
     match result {
         Err(Error::Transport { message, .. }) => {
-            assert!(message.contains("version 2"), "{message}");
+            assert!(message.contains("version 3"), "{message}");
         }
         other => panic!("expected Transport, got {other:?}"),
     }
-    assert!(ensure_supported_version(2).is_err());
+    assert!(ensure_supported_version(3).is_err());
     assert!(ensure_supported_version(CODEC_VERSION).is_ok());
 }
 
@@ -574,7 +577,7 @@ fn entry_codec_decode_ignores_unknown_fields_within_the_same_version() {
         .into_iter()
         .map(|(n, v)| (n, Bytes::from(v)))
         .collect();
-    stored.push(("z".into(), Bytes::from_static(b"future")));
+    stored.push(("q".into(), Bytes::from_static(b"future")));
 
     let msg = decode(StreamId::MIN, 0, stored, CODEC_VERSION).expect("decodes");
 

@@ -47,6 +47,7 @@ async fn xadd(conn: &Connection, key: &str, partition_key: &str, body: &[u8]) ->
         correlation_id: None,
         trace_parent: None,
         headers: &HeaderBlock::empty(),
+        compressed: false,
     }
     .write_to(&mut cmd);
     let id: String = cmd.query_async(&mut conn.shared()).await.expect("XADD");

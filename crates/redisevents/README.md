@@ -538,6 +538,32 @@ abandons.
 
 ---
 
+## Compression
+
+A writer can compress a topic's bodies with zstd; handlers see the bytes that were published.
+
+```toml
+[topics."feed.prices"]
+compression = "zstd"   # default "none"
+```
+
+**Upgrade every producer and consumer of the topic first.** The first compressed write raises the topic to
+codec version 2: an older library then refuses to start on it, and one already running would skip what it
+cannot decode. Anything that reads the stream with raw `XRANGE` sees compressed bytes.
+
+A trained dictionary helps a lot on small, similar bodies. Train one by hand once the topic holds typical
+traffic; writers pick it up within a minute, and readers fetch it by id:
+
+```rust,ignore
+let report = StreamAdmin::new(conn, Keys::from_env())
+    .train_dictionary("feed.prices", &topic_options, &TrainOptions::default())
+    .await?;
+```
+
+Retrain after a schema change. Dictionaries live in `zd:{topic}` and are never deleted by the library:
+delete the key only together with the topic's streams, and restart its writers. A dictionary holds
+fragments of real messages. State streams are never compressed. See `WIRE.md` section 14 for rollback.
+
 ## Typed messages
 
 The calls above take bytes and a type string. When a topic carries one Rust type, implement
