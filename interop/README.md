@@ -18,6 +18,7 @@ publish --topic T --partitions N --key K [--key K2 ...] --type TYPE --body-b64 B
         [--header k=v ...] [--correlation C] [--traceparent TP] [--count N] [--seq]
         [--batch | --buffered] [--no-warmup] [--compress]
 train-dictionary --topic T --partitions N
+compression-support
 consume --topic T --consumer C --partitions N --expect N --timeout SECONDS
         [--lease-ttl S [--lease-renew S]] [--stall-seconds N] [--wedge]
         [--delivery ordered|work_queue] [--batch-size N] [--delay-ms MS]

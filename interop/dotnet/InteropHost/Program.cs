@@ -91,6 +91,7 @@ internal static class Cli
             "positions" => await Positions(a),
             "admin-reset" => await AdminReset(a),
             "meta" => await Meta(a),
+            "compression-support" => CompressionSupport(),
             "train-dictionary" => await TrainDictionary(a),
             "publish-typed" => await PublishTyped(a),
             "consume-typed" => await ConsumeTyped(a),
@@ -526,6 +527,9 @@ internal static class Cli
         });
         return 0;
     }
+
+    // Exit 3 makes the runner skip a compression scenario for a RedisEvents that cannot read compressed topics.
+    private static int CompressionSupport() => typeof(TopicOptions).GetProperty("Compression") is null ? 3 : 0;
 
     private static async Task<int> TrainDictionary(Args a)
     {

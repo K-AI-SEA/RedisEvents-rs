@@ -172,6 +172,8 @@ enum Verb {
         #[arg(long)]
         to_id: String,
     },
+    /// Succeeds: this library reads and writes compressed topics.
+    CompressionSupport,
     /// Train and install a compression dictionary from the topic's entries.
     TrainDictionary {
         #[arg(long)]
@@ -601,6 +603,7 @@ fn main() -> ExitCode {
     match &cli.verb {
         Verb::Publish(args) => run_publish(redis, args),
         Verb::Meta { topic } => run_meta(redis, topic),
+        Verb::CompressionSupport => ExitCode::SUCCESS,
         Verb::TrainDictionary { topic, partitions } => run_train(redis, topic, *partitions),
         Verb::AdminReset {
             topic,

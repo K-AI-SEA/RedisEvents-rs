@@ -301,6 +301,9 @@ scenario("buffered_publish_cold_order")(lambda ctx: _bulk(ctx, "buffered", "--no
 
 
 def _compressed(ctx: Ctx, topic: str, count: int, body: str, offset: int = 0):
+    # Both ends must understand compression: an older C# package skips the pair instead of refusing the topic.
+    ctx.p.run("compression-support")
+    ctx.c.run("compression-support")
     ctx.publish(ctx.p, topic, 1, ["a"], "--seq", "--compress", count=count, body=body)
     entries = ctx.redis.xrange(ctx.stream_key(topic, 0))[offset:]
     check(all(f.get("z") == b"zstd" for _, f in entries), "entries were not compressed")
