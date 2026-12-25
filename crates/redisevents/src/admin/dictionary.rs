@@ -11,6 +11,9 @@ use crate::consumer::fetch::{needed_dictionaries, parse_entry_list};
 use crate::error::{Error, Result};
 use crate::wire::{StreamId, codec};
 
+/// Entries read per command, so one reply stays well inside the response timeout.
+const SAMPLE_PAGE: usize = 500;
+
 /// Fewer sampled bodies than this cannot train a useful dictionary.
 const MIN_SAMPLES: usize = 100;
 
@@ -63,6 +66,30 @@ impl StreamAdmin {
         options: &TopicOptions,
         train: &TrainOptions,
     ) -> Result<TrainReport> {
+        self.train(topic, options, train, true).await
+    }
+
+    /// [`StreamAdmin::train_dictionary`] without installing anything: the report says what a new
+    /// dictionary would do, and [`TrainReport::installed`] is false.
+    ///
+    /// # Errors
+    /// As [`StreamAdmin::train_dictionary`].
+    pub async fn measure_dictionary(
+        &self,
+        topic: &str,
+        options: &TopicOptions,
+        train: &TrainOptions,
+    ) -> Result<TrainReport> {
+        self.train(topic, options, train, false).await
+    }
+
+    async fn train(
+        &self,
+        topic: &str,
+        options: &TopicOptions,
+        train: &TrainOptions,
+        install: bool,
+    ) -> Result<TrainReport> {
         if topic.trim().is_empty() || options.partitions == 0 {
             return Err(Error::invalid_argument(
                 "train_dictionary needs a topic with at least one partition.",
@@ -105,7 +132,7 @@ impl StreamAdmin {
         };
         let ratio = ratio(&Encoder::new(Some(&dictionary))?, &held_out)?;
         let current_ratio = self::ratio(&Encoder::new(in_use.as_deref())?, &held_out)?;
-        let installed = ratio < current_ratio;
+        let installed = install && ratio < current_ratio;
         if installed {
             let _: i64 = redis::cmd("HSETNX")
                 .arg(&key)
@@ -154,27 +181,39 @@ impl StreamAdmin {
             let key = self
                 .keys()
                 .stream(topic, partition, options.co_locate_partitions);
-            let reply: Value = redis::cmd("XREVRANGE")
-                .arg(&key)
-                .arg("+")
-                .arg("-")
-                .arg("COUNT")
-                .arg(per_partition)
-                .query_async(&mut shared)
-                .await?;
-            let entries = parse_entry_list(reply, false)?;
-            cache.ensure(needed_dictionaries(&entries)).await?;
-            for entry in entries {
-                let msg = codec::decode_with(
-                    StreamId::MIN,
-                    partition,
-                    entry.fields,
-                    codec::CODEC_VERSION,
-                    |id| cache.get(id),
-                )?;
-                if msg.body().len() >= compression::MIN_BODY_LEN {
-                    bodies.push(Bytes::copy_from_slice(msg.body()));
+            let mut end = "+".to_owned();
+            let mut left = per_partition;
+            while left > 0 {
+                let count = left.min(SAMPLE_PAGE);
+                let reply: Value = redis::cmd("XREVRANGE")
+                    .arg(&key)
+                    .arg(&end)
+                    .arg("-")
+                    .arg("COUNT")
+                    .arg(count)
+                    .query_async(&mut shared)
+                    .await?;
+                let entries = parse_entry_list(reply, false)?;
+                let read = entries.len();
+                let Some(oldest) = entries.last() else { break };
+                end = format!("({}", oldest.id);
+                cache.ensure(needed_dictionaries(&entries)).await?;
+                for entry in entries {
+                    let msg = codec::decode_with(
+                        StreamId::MIN,
+                        partition,
+                        entry.fields,
+                        codec::CODEC_VERSION,
+                        |id| cache.get(id),
+                    )?;
+                    if msg.body().len() >= compression::MIN_BODY_LEN {
+                        bodies.push(Bytes::copy_from_slice(msg.body()));
+                    }
                 }
+                if read < count {
+                    break;
+                }
+                left -= read;
             }
         }
         Ok(bodies)
