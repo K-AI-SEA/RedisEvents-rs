@@ -38,6 +38,7 @@
 //! - A failed `XACK` puts its ids back so the retry acks them (C# drops them and leaves the
 //!   entries to the claim sweep).
 
+use crate::compression::DictionaryCache;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -478,6 +479,7 @@ enum Live {
 
 /// One read loop's group fetch over one or more partitions (C# `WorkQueueFetch`).
 pub(crate) struct WorkQueueFetch {
+    dictionaries: Option<DictionaryCache>,
     shared: ConnectionManager,
     live: Live,
     settings: GroupSettings,
@@ -544,6 +546,7 @@ impl WorkQueueFetch {
             }
         }
         Ok(Self {
+            dictionaries: None,
             shared: conn.shared(),
             live,
             settings,
@@ -871,6 +874,12 @@ impl WorkQueueFetch {
         self.accept(i, fresh).await
     }
 
+    /// Where to look up the dictionaries compressed entries name.
+    pub(crate) fn with_dictionaries(mut self, dictionaries: DictionaryCache) -> Self {
+        self.dictionaries = Some(dictionaries);
+        self
+    }
+
     /// Decodes a group read's entries for stream `i` and records their ids for the ack. Entries
     /// with no fields (deleted or trimmed while pending) cannot be handled; they are acked at once.
     async fn accept(&mut self, i: usize, entries: Vec<RawEntry>) -> Result<Option<StreamBatch>> {
@@ -891,13 +900,20 @@ impl WorkQueueFetch {
         };
         let partition = self.streams[i].partition;
         let ids: Vec<StreamId> = entries.iter().map(|e| e.id).collect();
+        // Failing here leaves the entries pending, so they are claimed again, never lost.
+        if let Some(dictionaries) = &self.dictionaries {
+            dictionaries
+                .ensure(fetch::needed_dictionaries(&entries))
+                .await?;
+        }
         let mut msgs = Vec::with_capacity(entries.len());
         for e in entries {
-            msgs.push(codec::decode(
+            msgs.push(codec::decode_with(
                 e.id,
                 partition,
                 e.fields,
                 self.settings.codec_version,
+                |id| self.dictionaries.as_ref().and_then(|d| d.get(id)),
             )?);
         }
         let dropped = self.streams[i].pending.add(ids);

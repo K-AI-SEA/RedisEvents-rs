@@ -672,7 +672,7 @@ async fn an_unsupported_recorded_codec_version_is_refused() {
     let _: () = redis::cmd("HSET")
         .arg(redis.keys().topic_meta(&topic))
         .arg("v")
-        .arg(2)
+        .arg(3)
         .query_async(&mut conn)
         .await
         .unwrap();
@@ -686,7 +686,7 @@ async fn an_unsupported_recorded_codec_version_is_refused() {
     .await
     .unwrap_err();
     match &err {
-        Error::Config(message) => assert!(message.contains("codec version 2"), "{message}"),
+        Error::Config(message) => assert!(message.contains("codec version 3"), "{message}"),
         other => panic!("expected a config error, got {other:?}"),
     }
 }

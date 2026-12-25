@@ -48,6 +48,7 @@
 // Consumed by C2 (worker.rs); until it lands, only the tests here use these items.
 #![cfg_attr(not(test), allow(dead_code))]
 
+use crate::compression::DictionaryCache;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -316,6 +317,7 @@ pub(crate) struct Fetch {
     cursors: Vec<Cursor>,
     count: u32,
     codec_version: u32,
+    dictionaries: Option<DictionaryCache>,
     #[cfg(test)]
     reads_issued: u64,
 }
@@ -409,9 +411,16 @@ impl Fetch {
             cursors,
             count: batch_size,
             codec_version,
+            dictionaries: None,
             #[cfg(test)]
             reads_issued: 0,
         })
+    }
+
+    /// Where to look up the dictionaries compressed entries name.
+    pub(crate) fn with_dictionaries(mut self, dictionaries: DictionaryCache) -> Self {
+        self.dictionaries = Some(dictionaries);
+        self
     }
 
     /// The id the next read of `partition` starts after; `None` if this fetch does not cover it.
@@ -494,7 +503,7 @@ impl Fetch {
                 (cmd.query_async::<Value>(&mut shared).await?, None)
             }
         };
-        let batches = match self.accept(reply) {
+        let batches = match self.accept(reply).await {
             Ok(batches) => batches,
             Err(e) => {
                 // A reply that does not answer the read sent is evidence the connection's replies
@@ -529,10 +538,10 @@ impl Fetch {
         Ok(batches)
     }
 
-    /// Parses, validates and decodes `reply`, then advances the cursors. Nothing moves on an
+    /// Parses, validates and decodes `reply`, loading any dictionary it needs, then advances the cursors. Nothing moves on an
     /// error. Every slice's ids must be strictly after the cursor sent and ascending, or the reply
     /// is not the answer to this read.
-    fn accept(&mut self, reply: Value) -> Result<Vec<StreamBatch>> {
+    async fn accept(&mut self, reply: Value) -> Result<Vec<StreamBatch>> {
         let keys: Vec<&[u8]> = self.cursors.iter().map(|c| c.key.as_bytes()).collect();
         let slices = parse_all(reply, &keys)?;
         for slice in &slices {
@@ -549,6 +558,14 @@ impl Fetch {
                 }
                 previous = entry.id;
             }
+        }
+        if let Some(dictionaries) = &self.dictionaries {
+            let requested = slices
+                .iter()
+                .filter(|s| matches!(s.key, SliceKey::Requested(_)));
+            dictionaries
+                .ensure(needed_dictionaries(requested.flat_map(|s| &s.entries)))
+                .await?;
         }
         let mut batches = Vec::with_capacity(slices.len());
         let mut foreign = 0usize;
@@ -568,11 +585,12 @@ impl Fetch {
             let last = slice.entries.last().map_or(StreamId::MIN, |e| e.id);
             let mut msgs = Vec::with_capacity(slice.entries.len());
             for e in slice.entries {
-                msgs.push(codec::decode(
+                msgs.push(codec::decode_with(
                     e.id,
                     partition,
                     e.fields,
                     self.codec_version,
+                    |id| self.dictionaries.as_ref().and_then(|d| d.get(id)),
                 )?);
             }
             batches.push((
@@ -597,6 +615,19 @@ impl Fetch {
             })
             .collect())
     }
+}
+
+/// The dictionary ids the compressed entries among `entries` name.
+pub(crate) fn needed_dictionaries<'a>(entries: impl IntoIterator<Item = &'a RawEntry>) -> Vec<u32> {
+    let mut ids: Vec<u32> = entries
+        .into_iter()
+        .filter(|e| e.fields.iter().any(|(n, _)| n.as_ref() == b"z"))
+        .filter_map(|e| e.fields.iter().find(|(n, _)| n.as_ref() == b"b"))
+        .filter_map(|(_, body)| crate::compression::frame_dictionary_id(body))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 /// The idle back-off ladder: 0 → 1 → 2 → 4 … capped at `max`; `max` 0 pins 0.

@@ -11,7 +11,7 @@ pub mod msg;
 pub mod router;
 pub mod stream_id;
 
-pub use codec::{CODEC_VERSION, EntryFields};
+pub use codec::{CODEC_VERSION, CODEC_VERSION_COMPRESSED, EntryFields};
 pub use header_block::{Header, HeaderBlock, HeaderIter};
 pub use keys::Keys;
 pub use msg::{StreamMsg, TypedMsg};

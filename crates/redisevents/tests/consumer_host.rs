@@ -436,7 +436,7 @@ async fn startup_refuses_an_unknown_codec_version() {
         .arg("partitions")
         .arg(1)
         .arg("v")
-        .arg(2)
+        .arg(3)
         .query_async::<()>(&mut redis.connect().await.shared())
         .await
         .expect("HSET");

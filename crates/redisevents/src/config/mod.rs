@@ -66,6 +66,22 @@ pub struct TopicOptions {
     pub state_metadata: bool,
     /// Fraction of `MAXLEN` at which a clamped trim is released.
     pub clamp_release_threshold: f64,
+    /// How this process writes bodies to the topic. Readers ignore it. State entries are never
+    /// compressed.
+    pub compression: Compression,
+}
+
+/// Body compression (`WIRE.md` §14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Compression {
+    /// Bodies are written as published.
+    #[default]
+    None,
+    /// zstd, with the topic's current dictionary if it has one. Every reader of the topic must
+    /// understand codec version 2 first.
+    Zstd,
 }
 
 impl TopicOptions {
@@ -96,6 +112,7 @@ impl Default for TopicOptions {
             co_locate_partitions: true,
             state_metadata: false,
             clamp_release_threshold: 0.8,
+            compression: Compression::None,
         }
     }
 }

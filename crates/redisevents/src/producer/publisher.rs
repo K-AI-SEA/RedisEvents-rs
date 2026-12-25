@@ -2,11 +2,14 @@
 //! via `admin::meta`). The struct and its trait impl are part of the frozen surface; the private
 //! fields and the constructor's internals are B1's.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 
 use super::{PublishOptions, Publisher};
 use crate::admin::meta::ensure_topic_meta;
-use crate::config::TopicOptions;
+use crate::compression::{self, Encoder, TopicCompressor};
+use crate::config::{Compression, TopicOptions};
 use crate::connection::Connection;
 use crate::diagnostics::activity::{current_traceparent, start_publish};
 use crate::diagnostics::instruments::record_published;
@@ -26,6 +29,7 @@ pub struct StreamPublisher {
     options: TopicOptions,
     router: Router,
     layout: Layout,
+    compressor: Option<TopicCompressor>,
 }
 
 impl StreamPublisher {
@@ -55,11 +59,14 @@ impl StreamPublisher {
             partitions: options.partitions,
             round_robin: RoundRobin::new(),
         };
+        let compressor = (options.compression == Compression::Zstd)
+            .then(|| TopicCompressor::new(&keys, &router.topic));
         Ok(Self {
             conn,
             options,
             router,
             layout,
+            compressor,
         })
     }
 
@@ -199,6 +206,14 @@ impl StreamPublisher {
         })
     }
 
+    /// `None` when the topic is not compressed.
+    async fn encoder(&self) -> Result<Option<Arc<Encoder>>> {
+        match &self.compressor {
+            Some(c) => c.encoder(&self.conn).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
     async fn send_one(
         &self,
         prepared: &Prepared,
@@ -207,7 +222,16 @@ impl StreamPublisher {
         msg_type: &str,
         options: &PublishOptions,
     ) -> Result<StreamId> {
-        let fields = entry_fields(prepared, partition_key, body, msg_type, options);
+        let encoder = self.encoder().await?;
+        let (body, compressed) = compression::encode(encoder.as_deref(), body)?;
+        let fields = entry_fields(
+            prepared,
+            partition_key,
+            &body,
+            msg_type,
+            options,
+            compressed,
+        );
         let cmd = self.layout.xadd(prepared.partition, &fields)?;
         let mut conn = self.conn.shared();
         let reply: redis::RedisResult<String> = cmd.query_async(&mut conn).await;
@@ -228,8 +252,17 @@ impl StreamPublisher {
         // counted before a failure is reported.
         let mut pipe = redis::Pipeline::with_capacity(bodies.len());
         pipe.ignore_errors();
+        let encoder = self.encoder().await?;
         for body in bodies {
-            let fields = entry_fields(prepared, partition_key, body, msg_type, options);
+            let (body, compressed) = compression::encode(encoder.as_deref(), body)?;
+            let fields = entry_fields(
+                prepared,
+                partition_key,
+                &body,
+                msg_type,
+                options,
+                compressed,
+            );
             pipe.add_command(self.layout.xadd(prepared.partition, &fields)?);
         }
         let mut conn = self.conn.shared();
@@ -290,16 +323,28 @@ impl StreamPublisher {
         let mut issued: Vec<(usize, u32)> = Vec::with_capacity(entries.len());
         let mut pipe = redis::Pipeline::with_capacity(entries.len());
         pipe.ignore_errors();
+        let encoder = match self.encoder().await {
+            Ok(encoder) => encoder,
+            Err(e) => {
+                let message = e.to_string();
+                return entries
+                    .iter()
+                    .map(|_| Err(Error::transport(message.clone())))
+                    .collect();
+            }
+        };
         for (i, entry) in entries.iter().enumerate() {
             let cmd = self
                 .prepare(entry.partition_key, entry.options)
                 .and_then(|prepared| {
+                    let (body, compressed) = compression::encode(encoder.as_deref(), entry.body)?;
                     let fields = entry_fields(
                         &prepared,
                         entry.partition_key,
-                        entry.body,
+                        &body,
                         entry.msg_type,
                         entry.options,
+                        compressed,
                     );
                     self.layout
                         .xadd(prepared.partition, &fields)
@@ -409,6 +454,7 @@ fn entry_fields<'a>(
     body: &'a [u8],
     msg_type: &'a str,
     options: &'a PublishOptions,
+    compressed: bool,
 ) -> EntryFields<'a> {
     EntryFields {
         body,
@@ -417,6 +463,7 @@ fn entry_fields<'a>(
         correlation_id: options.correlation_id.as_deref(),
         trace_parent: prepared.trace_parent.as_deref(),
         headers: &prepared.headers,
+        compressed,
     }
 }
 
@@ -502,6 +549,7 @@ mod tests {
             correlation_id: Some(""),
             trace_parent: None,
             headers: &headers,
+            compressed: false,
         };
         let cmd = layout(&["MAXLEN", "~", "10"]).xadd(0, &fields).unwrap();
         let args = cmd_args(&cmd);
@@ -523,6 +571,7 @@ mod tests {
             correlation_id: None,
             trace_parent: Some("00-x"),
             headers: &HeaderBlock::empty(),
+            compressed: false,
         };
         let cmd = layout(&[]).xadd(1, &fields).unwrap();
         let expected: Vec<&[u8]> = vec![
@@ -540,6 +589,7 @@ mod tests {
             correlation_id: None,
             trace_parent: None,
             headers: &HeaderBlock::empty(),
+            compressed: false,
         };
         assert!(matches!(
             layout(&[]).xadd(2, &fields),

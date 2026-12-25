@@ -5,6 +5,13 @@ and the crates follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added: zstd body compression with trained dictionaries (breaking: 0.6)
+
+- `TopicOptions::compression` (`none` default, `zstd`), written as entry field `z`; topic codec version 2.
+  Upgrade every reader and writer of a topic before turning it on (`wire-spec/WIRE.md` section 14).
+- `StreamAdmin::train_dictionary`; dictionaries in `<prefix>zd:{topic}`.
+- Breaking: `TopicOptions` and `EntryFields` have new fields (`compression`, `compressed`).
+
 ### Fixed: StackExchange.Redis command-map entries in a connection string
 
 - `connection::stackexchange::to_redis_url` now ignores `$COMMAND=` / `$COMMAND=NEWNAME` options (e.g. `$SELECT=`,

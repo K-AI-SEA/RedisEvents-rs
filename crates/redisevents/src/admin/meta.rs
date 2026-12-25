@@ -22,7 +22,7 @@ use crate::config::TopicOptions;
 use crate::connection::Connection;
 use crate::error::{Error, Result};
 use crate::wire::Keys;
-use crate::wire::codec::CODEC_VERSION;
+use crate::wire::codec::{CODEC_VERSION, CODEC_VERSION_COMPRESSED};
 
 /// Field of `m:{topic}` holding the codec version the topic was created under.
 const FIELD_VERSION: &str = "v";
@@ -53,7 +53,7 @@ impl TopicMeta {
         self.partitions
     }
 
-    /// The codec version this build writes (`v`).
+    /// The codec version a new topic is created with (`v`); a compressing writer raises it to 2.
     #[must_use]
     pub const fn codec_version(self) -> u32 {
         CODEC_VERSION
@@ -150,10 +150,10 @@ pub async fn ensure_topic_meta(
     if let Some(version) = recorded_version
         .as_deref()
         .and_then(|v| v.parse::<u32>().ok())
-        && version != CODEC_VERSION
+        && crate::wire::codec::ensure_supported_version(version).is_err()
     {
         return Err(Error::config(format!(
-            "Topic '{topic}' was created under stream codec version {version}, but this build writes and reads version {CODEC_VERSION}. Refusing to start rather than mis-parse entries; upgrade the service or check the 'v' field of the topic's m:{{topic}} hash."
+            "Topic '{topic}' was created under stream codec version {version}, but this build only understands versions {CODEC_VERSION} and {CODEC_VERSION_COMPRESSED}. Refusing to start rather than mis-parse entries; upgrade the service or check the 'v' field of the topic's m:{{topic}} hash."
         )));
     }
 

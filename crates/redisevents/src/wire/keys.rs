@@ -139,6 +139,12 @@ impl Keys {
         format!("{}m:{}", self.prefix, self.tag(topic))
     }
 
+    /// Compression dictionaries: `<prefix>zd:{topic}`.
+    #[must_use]
+    pub fn dictionaries(&self, topic: &str) -> String {
+        format!("{}zd:{}", self.prefix, self.tag(topic))
+    }
+
     /// State stream (outbox / event sourcing): `<prefix>{topic}:state:<name>`.
     #[must_use]
     pub fn state(&self, topic: &str, name: &str) -> String {

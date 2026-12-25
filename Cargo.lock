@@ -1380,7 +1380,7 @@ dependencies = [
 
 [[package]]
 name = "interop-rust-host"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1394,7 +1394,7 @@ dependencies = [
 
 [[package]]
 name = "inventory-command"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "bytes",
@@ -1413,7 +1413,7 @@ dependencies = [
 
 [[package]]
 name = "inventory-domain"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1422,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "inventory-views"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "inventory-domain",
@@ -2182,7 +2182,7 @@ dependencies = [
 
 [[package]]
 name = "redisevents"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2203,11 +2203,12 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "xxhash-rust",
+ "zstd",
 ]
 
 [[package]]
 name = "redisevents-axum"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "redis",
@@ -2222,7 +2223,7 @@ dependencies = [
 
 [[package]]
 name = "redisevents-eventsourcing"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "inventory-domain",
@@ -2242,7 +2243,7 @@ dependencies = [
 
 [[package]]
 name = "redisevents-msgpack"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2260,7 +2261,7 @@ dependencies = [
 
 [[package]]
 name = "redisevents-projections"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "inventory-domain",
@@ -2280,7 +2281,7 @@ dependencies = [
 
 [[package]]
 name = "redisevents-restate"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2294,7 +2295,7 @@ dependencies = [
 
 [[package]]
 name = "redisevents-test-support"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "redis",
@@ -3799,3 +3800,31 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zstd"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "7.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.1+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2942abde77c8e89708627091e1001f664c8f50e4979ca99d0d30a4ee5f40127"
+dependencies = [
+ "cc",
+ "pkg-config",
+]

@@ -300,6 +300,40 @@ scenario("buffered_publish")(lambda ctx: _bulk(ctx, "buffered"))
 scenario("buffered_publish_cold_order")(lambda ctx: _bulk(ctx, "buffered", "--no-warmup"))
 
 
+def _compressed(ctx: Ctx, topic: str, count: int, body: str, offset: int = 0):
+    # Both ends must understand compression: an older C# package skips the pair instead of refusing the topic.
+    ctx.p.run("compression-support")
+    ctx.c.run("compression-support")
+    ctx.publish(ctx.p, topic, 1, ["a"], "--seq", "--compress", count=count, body=body)
+    entries = ctx.redis.xrange(ctx.stream_key(topic, 0))[offset:]
+    check(all(f.get("z") == b"zstd" for _, f in entries), "entries were not compressed")
+
+
+@scenario("compressed_bodies")
+def compressed(ctx: Ctx):
+    topic = ctx.topic("zstd")
+    body = "the same words again and again " * 20
+    _compressed(ctx, topic, 5, body)
+    check(ctx.redis.hgetall(f"{ctx.prefix}m:{{{topic}}}")["v"] == b"2", "topic not at codec version 2")
+    _, got = ctx.consume(ctx.c, topic, "g", 1, 5)
+    check([m["body_b64"] for m in got] == [b64(f"{body}|a|{i}") for i in range(5)], "bodies differ")
+
+
+@scenario("compressed_with_a_dictionary")
+def dictionary(ctx: Ctx):
+    topic = ctx.topic("zstd-dict")
+    body = json.dumps({"market": "win", "source": "exchange-feed", "status": "open",
+                       "selections": [{"name": f"runner {i}", "price": i * 1.5} for i in range(6)]})
+    _compressed(ctx, topic, 500, body)
+    _, [trained] = ctx.p.run("train-dictionary", "--topic", topic, "--partitions", "1")
+    check(trained["installed"], f"dictionary not installed: {trained}")
+    _compressed(ctx, topic, 5, body, offset=500)
+    stored = ctx.redis.hgetall(f"{ctx.prefix}zd:{{{topic}}}")
+    check(stored["current"] == str(trained["dictionaryId"]).encode(), "current is not the trained id")
+    _, got = ctx.consume(ctx.c, topic, "g", 1, 505)
+    check(len(got) == 505 and got[-1]["body_b64"] == b64(f"{body}|a|4"), "bodies differ")
+
+
 @scenario("positions_resume")
 def resume(ctx: Ctx):
     topic = ctx.topic("resume")
@@ -362,10 +396,10 @@ def grow(ctx: Ctx):
 def codec_guard(ctx: Ctx):
     topic = ctx.topic("codec")
     ctx.publish(ctx.p, topic, 1, ["a"])
-    check(ctx.redis.call("HSET", f"{ctx.prefix}m:{{{topic}}}", "v", "2") == 0, "v field not there to bump")
+    check(ctx.redis.call("HSET", f"{ctx.prefix}m:{{{topic}}}", "v", "3") == 0, "v field not there to bump")
     rc, lines = ctx.c.run("consume", "--topic", topic, "--consumer", "g", "--partitions", "1", "--expect", "1",
                           "--timeout", "5", allow=(REFUSED,))
-    check(not ctx.messages(lines), "a v=2 topic must not be decoded")
+    check(not ctx.messages(lines), "a v=3 topic must not be decoded")
     rc, lines = ctx.p.run("publish", "--topic", topic, "--partitions", "1", "--key", "a", "--type", "t",
                           "--body-b64", b64("x"), allow=(REFUSED,))
 

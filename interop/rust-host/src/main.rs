@@ -18,10 +18,11 @@ use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
 use redisevents::Connection;
+use redisevents::admin::dictionary::TrainOptions;
 use redisevents::admin::stream_admin::{ResetOptions, ResetTarget, StreamAdmin};
 use redisevents::config::{
-    ConsumerOptions, DeliveryMode, InstanceMode, InstanceOptions, ProducerOptions, StreamOptions,
-    TopicOptions,
+    Compression, ConsumerOptions, DeliveryMode, InstanceMode, InstanceOptions, ProducerOptions,
+    StreamOptions, TopicOptions,
 };
 use redisevents::consumer::Streams;
 use redisevents::producer::{
@@ -86,6 +87,9 @@ struct PublishArgs {
     /// before its first write, so the cold-start reorder cannot occur here either way.
     #[arg(long)]
     no_warmup: bool,
+    /// Publish with zstd compression.
+    #[arg(long)]
+    compress: bool,
 }
 
 /// The stalled-owner scenario's knobs on `consume`.
@@ -167,6 +171,15 @@ enum Verb {
         partition: Option<u32>,
         #[arg(long)]
         to_id: String,
+    },
+    /// Succeeds: this library reads and writes compressed topics.
+    CompressionSupport,
+    /// Train and install a compression dictionary from the topic's entries.
+    TrainDictionary {
+        #[arg(long)]
+        topic: String,
+        #[arg(long, default_value_t = 1)]
+        partitions: u32,
     },
     /// Print the `m:{topic}` meta hash.
     Meta {
@@ -590,6 +603,8 @@ fn main() -> ExitCode {
     match &cli.verb {
         Verb::Publish(args) => run_publish(redis, args),
         Verb::Meta { topic } => run_meta(redis, topic),
+        Verb::CompressionSupport => ExitCode::SUCCESS,
+        Verb::TrainDictionary { topic, partitions } => run_train(redis, topic, *partitions),
         Verb::AdminReset {
             topic,
             consumer,
@@ -709,6 +724,11 @@ async fn publish_all(
     let conn = Connection::connect(url).await?;
     let topic_options = TopicOptions {
         partitions: args.partitions,
+        compression: if args.compress {
+            Compression::Zstd
+        } else {
+            Compression::None
+        },
         ..TopicOptions::default()
     };
     // Reconciles the topic meta first: a partition shrink is refused here (`Error::Config`).
@@ -804,6 +824,35 @@ async fn publish_batches<P: Publisher>(
         published += args.count;
     }
     Ok(published)
+}
+
+/// `train-dictionary`: one `trained` line.
+fn run_train(redis: Option<&str>, topic: &str, partitions: u32) -> ExitCode {
+    let url = redis_url(redis);
+    let result = run(async {
+        let conn = Connection::connect(&url).await?;
+        let options = TopicOptions {
+            partitions,
+            ..TopicOptions::default()
+        };
+        let train = TrainOptions {
+            max_size: 4096,
+            ..TrainOptions::default()
+        };
+        StreamAdmin::new(conn, Keys::from_env())
+            .train_dictionary(topic, &options, &train)
+            .await
+    });
+    match result {
+        Ok(r) => {
+            println!(
+                "{}",
+                serde_json::json!({"event": "trained", "dictionaryId": r.dictionary_id, "installed": r.installed})
+            );
+            ExitCode::SUCCESS
+        }
+        Err(code) => code,
+    }
 }
 
 /// `meta`: the `m:{topic}` hash, `{"event":"meta","fields":{...}}`.

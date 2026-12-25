@@ -30,8 +30,9 @@
 //! replayed inside the script after the checks.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -41,7 +42,8 @@ use tokio::sync::Mutex;
 
 use super::PublishOptions;
 use super::publisher::route;
-use crate::config::{TopicOptions, TrimMode};
+use crate::compression::{Encoder, TopicCompressor};
+use crate::config::{Compression, TopicOptions, TrimMode};
 use crate::connection::Connection;
 use crate::diagnostics::activity::{current_traceparent, start_publish};
 use crate::diagnostics::instruments::record_published;
@@ -173,6 +175,7 @@ pub struct Outbox {
     response_timeout: Duration,
     dedicated: Mutex<Option<MultiplexedConnection>>,
     round_robin: RoundRobin,
+    compressors: StdMutex<HashMap<String, Arc<TopicCompressor>>>,
 }
 
 impl fmt::Debug for Outbox {
@@ -198,6 +201,7 @@ impl Outbox {
             response_timeout: Self::DEFAULT_RESPONSE_TIMEOUT,
             dedicated: Mutex::new(None),
             round_robin: RoundRobin::new(),
+            compressors: StdMutex::default(),
         }
     }
 
@@ -306,13 +310,19 @@ impl Outbox {
             .copied()
             .chain(conditions.iter().map(Condition::key))
             .collect();
-        let plans = plan_publishes(
+        let mut plans = plan_publishes(
             &self.keys,
             &self.round_robin,
             publishes,
             &declared,
             trace.as_deref(),
         )?;
+        for (plan, publish) in plans.iter_mut().zip(publishes) {
+            if publish.topic_options.compression == Compression::Zstd {
+                let encoder = self.compressor(publish.topic).encoder(&self.conn).await?;
+                plan.compress(Some(&encoder), publish.body)?;
+            }
+        }
         let first = &plans[0];
         let (topic, count) = (publishes[0].topic, plans.len());
         let mut pipe = redis::pipe();
@@ -371,6 +381,15 @@ impl Outbox {
         result
     }
 
+    fn compressor(&self, topic: &str) -> Arc<TopicCompressor> {
+        self.compressors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(topic.to_owned())
+            .or_insert_with(|| Arc::new(TopicCompressor::new(&self.keys, topic)))
+            .clone()
+    }
+
     async fn exec(&self, pipe: &redis::Pipeline) -> Result<Vec<Value>> {
         let mut guard = self.dedicated.lock().await;
         if guard.is_none() {
@@ -423,7 +442,8 @@ fn guarded_outbox(
             &plan.stream,
             plan.trim.clone(),
             OwnedFields {
-                body: Bytes::copy_from_slice(p.body),
+                body: Bytes::copy_from_slice(plan.frame.as_deref().unwrap_or(p.body)),
+                compressed: plan.frame.is_some(),
                 msg_type: p.msg_type.to_owned(),
                 partition_key: Some(p.partition_key.to_owned()),
                 correlation_id: p.options.correlation_id.clone(),
@@ -516,9 +536,17 @@ struct Planned {
     trim: Vec<String>,
     headers: HeaderBlock,
     trace_parent: Option<String>,
+    /// The body compressed, when the topic asks for it and it pays.
+    frame: Option<Vec<u8>>,
 }
 
 impl Planned {
+    /// Sets `frame` when `encoder` is there and compressing `body` pays.
+    fn compress(&mut self, encoder: Option<&Encoder>, body: &[u8]) -> Result<()> {
+        self.frame = encoder.map(|e| e.compress(body)).transpose()?.flatten();
+        Ok(())
+    }
+
     fn new(
         keys: &Keys,
         round_robin: &RoundRobin,
@@ -537,6 +565,7 @@ impl Planned {
             options.partition,
         )?;
         Ok(Self {
+            frame: None,
             partition,
             stream: keys.stream(topic, partition, topic_options.co_locate_partitions),
             trim: codec::max_len_args(topic_options.trim, topic_options.max_len()),
@@ -549,8 +578,13 @@ impl Planned {
     }
 
     fn fields<'a>(&'a self, p: &OutboxPublish<'a>) -> EntryFields<'a> {
+        let (body, compressed) = self
+            .frame
+            .as_deref()
+            .map_or((p.body, false), |frame| (frame, true));
         EntryFields {
-            body: p.body,
+            compressed,
+            body,
             msg_type: p.msg_type,
             partition_key: Some(p.partition_key),
             correlation_id: p.options.correlation_id.as_deref(),
@@ -807,6 +841,7 @@ enum GuardedCmd {
 /// The fields of one `XADD`, owned so a [`Guarded`] can hold them until it is sent.
 struct OwnedFields {
     body: Bytes,
+    compressed: bool,
     msg_type: String,
     partition_key: Option<String>,
     correlation_id: Option<String>,
@@ -818,6 +853,7 @@ impl OwnedFields {
     fn as_fields(&self) -> EntryFields<'_> {
         EntryFields {
             body: &self.body,
+            compressed: self.compressed,
             msg_type: &self.msg_type,
             partition_key: self.partition_key.as_deref(),
             correlation_id: self.correlation_id.as_deref(),
@@ -976,6 +1012,7 @@ pub struct StreamStore {
     topic: String,
     options: TopicOptions,
     round_robin: RoundRobin,
+    compressor: Option<TopicCompressor>,
 }
 
 impl StreamStore {
@@ -994,7 +1031,10 @@ impl StreamStore {
         require_non_blank(&topic, "topic")?;
         validate_topic(&topic, &options)?;
         Self::require_co_located_partitions(&topic, &options)?;
+        let compressor =
+            (options.compression == Compression::Zstd).then(|| TopicCompressor::new(&keys, &topic));
         Ok(Self {
+            compressor,
             conn,
             keys,
             topic,
@@ -1103,6 +1143,7 @@ impl StreamStore {
         expected_len: Option<u64>,
         partition_key: &str,
         events: &[StateEvent],
+        encoder: Option<&Encoder>,
     ) -> Result<(Guarded, Vec<u32>)> {
         let key = self.state_key(name)?;
         if events.is_empty() {
@@ -1125,7 +1166,7 @@ impl StreamStore {
                     self.topic
                 )));
             }
-            let plan = Planned::new(
+            let mut plan = Planned::new(
                 &self.keys,
                 &self.round_robin,
                 &self.topic,
@@ -1140,6 +1181,7 @@ impl StreamStore {
                 Vec::new(), // no MAXLEN on a state stream, ever: its length is its version
                 OwnedFields {
                     body: e.body.clone(),
+                    compressed: false, // state entries are never compressed
                     msg_type: e.msg_type.clone(),
                     partition_key: None,
                     correlation_id: e.options.correlation_id.clone().filter(|_| meta),
@@ -1151,6 +1193,7 @@ impl StreamStore {
                     },
                 },
             );
+            plan.compress(encoder, &e.body)?;
             topic_half.push((plan, e));
         }
         for (plan, e) in &topic_half {
@@ -1158,7 +1201,11 @@ impl StreamStore {
                 &plan.stream,
                 plan.trim.clone(),
                 OwnedFields {
-                    body: e.body.clone(),
+                    body: plan
+                        .frame
+                        .clone()
+                        .map_or_else(|| e.body.clone(), Bytes::from),
+                    compressed: plan.frame.is_some(),
                     msg_type: e.msg_type.clone(),
                     partition_key: Some(partition_key.to_owned()),
                     correlation_id: e.options.correlation_id.clone(),
@@ -1178,7 +1225,17 @@ impl StreamStore {
         partition_key: &str,
         events: &[StateEvent],
     ) -> Result<Option<Vec<StreamId>>> {
-        let (script, partitions) = self.build_append(name, expected_len, partition_key, events)?;
+        let encoder = match &self.compressor {
+            Some(c) => Some(c.encoder(&self.conn).await?),
+            None => None,
+        };
+        let (script, partitions) = self.build_append(
+            name,
+            expected_len,
+            partition_key,
+            events,
+            encoder.as_deref(),
+        )?;
         let first_partition = partitions[0];
         let count = u64::try_from(events.len()).unwrap_or(u64::MAX);
         let msg_type = (events.len() == 1).then_some(events[0].msg_type.as_str());
@@ -1383,6 +1440,7 @@ pub struct TopicForwarder {
     high_water_key: String,
     marker_ttl: Duration,
     round_robin: RoundRobin,
+    compressor: Option<TopicCompressor>,
 }
 
 impl TopicForwarder {
@@ -1401,7 +1459,10 @@ impl TopicForwarder {
     ) -> Result<Self> {
         let target = target_topic.into();
         let high_water_key = Outbox::state_key(&keys, &target, "forward:high-water")?;
+        let compressor = (options.compression == Compression::Zstd)
+            .then(|| TopicCompressor::new(&keys, &target));
         Ok(Self {
+            compressor,
             conn,
             keys,
             target,
@@ -1490,7 +1551,11 @@ impl TopicForwarder {
                 &plan.stream,
                 plan.trim.clone(),
                 OwnedFields {
-                    body: m.body.clone(),
+                    body: plan
+                        .frame
+                        .clone()
+                        .map_or_else(|| m.body.clone(), Bytes::from),
+                    compressed: plan.frame.is_some(),
                     msg_type: m.msg_type.clone(),
                     partition_key: Some(m.partition_key.clone()),
                     correlation_id: correlation_id.map(str::to_owned),
@@ -1554,7 +1619,7 @@ impl TopicForwarder {
                 topic_options: &self.options,
             })
             .collect();
-        let plans = plan_publishes(
+        let mut plans = plan_publishes(
             &self.keys,
             &self.round_robin,
             &views,
@@ -1562,6 +1627,12 @@ impl TopicForwarder {
             trace.as_deref(),
         )?;
 
+        if let Some(compressor) = &self.compressor {
+            let encoder = compressor.encoder(&self.conn).await?;
+            for (plan, m) in plans.iter_mut().zip(messages) {
+                plan.compress(Some(&encoder), &m.body)?;
+            }
+        }
         let script = self.build_forward(
             source,
             stored.as_deref(),
@@ -1870,6 +1941,7 @@ mod tests {
                 correlation_id: Some("c".into()),
                 trace_parent: Some(String::new()),
                 headers: HeaderBlock::empty(),
+                compressed: false,
             },
         );
         let cmd = g.to_cmd("EVALSHA", "h");

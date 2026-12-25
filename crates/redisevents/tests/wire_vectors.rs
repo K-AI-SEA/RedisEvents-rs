@@ -136,6 +136,7 @@ fn entries_write_fields_and_decode_round_trip() {
             correlation_id: correlation,
             trace_parent: trace,
             headers: &headers,
+            compressed: false,
         };
 
         // What `write_to` appends, as the (name, bytes) pairs the server would store.
@@ -390,5 +391,31 @@ fn formats_stream_id_parse_matches_vector() {
             assert_eq!(id.ms.to_string(), s(case, "ms"), "ms of {input:?}");
             assert_eq!(id.seq.to_string(), s(case, "seq"), "seq of {input:?}");
         }
+    }
+}
+
+#[test]
+fn zstd_frames_decode_to_their_bodies() {
+    use redisevents::compression::{Dictionary, decompress, frame_dictionary_id};
+
+    let v = vectors("zstd.json");
+    let b64 = |v: &Value| {
+        base64::engine::general_purpose::STANDARD
+            .decode(v.as_str().expect("string"))
+            .expect("base64")
+    };
+    let dictionary = Dictionary::new(&b64(&v["dictionary_b64"])).expect("dictionary");
+    for case in v["cases"].as_array().expect("cases") {
+        let frame = b64(&case["frame_b64"]);
+        let id = frame_dictionary_id(&frame);
+        assert_eq!(
+            u64::from(id.unwrap_or(0)),
+            case["dictionaryId"].as_u64().expect("id")
+        );
+        let body = decompress(&frame, id.map(|_| &dictionary)).expect("decompresses");
+        assert_eq!(body, b64(&case["body_b64"]), "{}", case["name"]);
+    }
+    for refused in v["refused_b64"].as_array().expect("refused") {
+        assert!(decompress(&b64(refused), None).is_err());
     }
 }

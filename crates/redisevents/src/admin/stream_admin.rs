@@ -225,6 +225,14 @@ impl StreamAdmin {
         Self { conn, keys }
     }
 
+    pub(super) fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub(super) fn keys(&self) -> &Keys {
+        &self.keys
+    }
+
     /// The marker field for one partition: `__reset:<partition>`.
     #[must_use]
     pub fn reset_marker_field(partition: u32) -> String {

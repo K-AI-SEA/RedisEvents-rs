@@ -47,6 +47,7 @@ fn entry_codec(c: &mut Criterion) {
                 correlation_id: Some("corr-1"),
                 trace_parent: None,
                 headers: &packed,
+                compressed: false,
             };
             encode(&fields)
         });
@@ -60,6 +61,7 @@ fn entry_codec(c: &mut Criterion) {
                 correlation_id: None,
                 trace_parent: None,
                 headers: &empty,
+                compressed: false,
             };
             encode(&fields)
         });

@@ -1,0 +1,193 @@
+//! Training a topic's compression dictionary (`WIRE.md` §14). Run by a person: nothing retrains on
+//! its own.
+
+use bytes::Bytes;
+use redis::Value;
+
+use super::stream_admin::StreamAdmin;
+use crate::compression::{self, CURRENT_FIELD, DictionaryCache, Encoder};
+use crate::config::TopicOptions;
+use crate::consumer::fetch::{needed_dictionaries, parse_entry_list};
+use crate::error::{Error, Result};
+use crate::wire::{StreamId, codec};
+
+/// Fewer sampled bodies than this cannot train a useful dictionary.
+const MIN_SAMPLES: usize = 100;
+
+/// How to train.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrainOptions {
+    /// The newest entries to sample, across all partitions.
+    pub samples: usize,
+    /// The largest dictionary, in bytes.
+    pub max_size: usize,
+}
+
+impl Default for TrainOptions {
+    fn default() -> Self {
+        Self {
+            samples: 10_000,
+            max_size: 64 * 1024,
+        }
+    }
+}
+
+/// What a training run found. Ratios are written size over plain size on bodies the dictionary was
+/// not trained on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct TrainReport {
+    /// The trained dictionary's id.
+    pub dictionary_id: u32,
+    /// Bodies sampled, half for training and half for measuring.
+    pub samples: usize,
+    /// The trained dictionary's ratio.
+    pub ratio: f64,
+    /// The ratio of what writers use now: the current dictionary, or zstd alone.
+    pub current_ratio: f64,
+    /// Whether the new dictionary was made current. It is not when it is no better.
+    pub installed: bool,
+}
+
+impl StreamAdmin {
+    /// Trains a dictionary from the newest entries of `topic` and makes it current if it beats what
+    /// writers use now. Writers pick it up within [`compression::REFRESH`]. Old dictionaries stay.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] for a blank topic or too few bodies of at least
+    /// [`compression::MIN_BODY_LEN`] bytes; [`Error::Transport`] when zstd fails or the id is taken
+    /// by different bytes; [`Error::Redis`].
+    pub async fn train_dictionary(
+        &self,
+        topic: &str,
+        options: &TopicOptions,
+        train: &TrainOptions,
+    ) -> Result<TrainReport> {
+        if topic.trim().is_empty() || options.partitions == 0 {
+            return Err(Error::invalid_argument(
+                "train_dictionary needs a topic with at least one partition.",
+            ));
+        }
+        let bodies = self.sample_bodies(topic, options, train.samples).await?;
+        if bodies.len() < MIN_SAMPLES {
+            return Err(Error::invalid_argument(format!(
+                "Topic '{topic}' gave {} bodies of at least {} bytes; training needs {MIN_SAMPLES}.",
+                bodies.len(),
+                compression::MIN_BODY_LEN
+            )));
+        }
+        let (training, held_out): (Vec<_>, Vec<_>) =
+            bodies.iter().enumerate().partition(|(i, _)| i % 2 == 0);
+        let training: Vec<&[u8]> = training.iter().map(|(_, b)| b.as_ref()).collect();
+        let held_out: Vec<&[u8]> = held_out.iter().map(|(_, b)| b.as_ref()).collect();
+        let dictionary = zstd::dict::from_samples(&training, train.max_size)
+            .map_err(|e| Error::transport_with("zstd: could not train a dictionary", e))?;
+        let dictionary_id = zstd::zstd_safe::get_dict_id_from_dict(&dictionary)
+            .ok_or_else(|| Error::transport("zstd: the trained dictionary has no id"))?
+            .get();
+
+        let key = self.keys().dictionaries(topic);
+        let mut shared = self.connection().shared();
+        let current: Option<String> = redis::cmd("HGET")
+            .arg(&key)
+            .arg(CURRENT_FIELD)
+            .query_async(&mut shared)
+            .await?;
+        let in_use: Option<Vec<u8>> = match &current {
+            Some(id) => {
+                redis::cmd("HGET")
+                    .arg(&key)
+                    .arg(id)
+                    .query_async(&mut shared)
+                    .await?
+            }
+            None => None,
+        };
+        let ratio = ratio(&Encoder::new(Some(&dictionary))?, &held_out)?;
+        let current_ratio = self::ratio(&Encoder::new(in_use.as_deref())?, &held_out)?;
+        let installed = ratio < current_ratio;
+        if installed {
+            let _: i64 = redis::cmd("HSETNX")
+                .arg(&key)
+                .arg(dictionary_id)
+                .arg(&dictionary)
+                .query_async(&mut shared)
+                .await?;
+            let stored: Vec<u8> = redis::cmd("HGET")
+                .arg(&key)
+                .arg(dictionary_id)
+                .query_async(&mut shared)
+                .await?;
+            if stored != dictionary {
+                return Err(Error::transport(format!(
+                    "'{key}' already holds a different dictionary under id {dictionary_id}; nothing was changed. Sample again later."
+                )));
+            }
+            let _: i64 = redis::cmd("HSET")
+                .arg(&key)
+                .arg(CURRENT_FIELD)
+                .arg(dictionary_id)
+                .query_async(&mut shared)
+                .await?;
+        }
+        Ok(TrainReport {
+            dictionary_id,
+            samples: bodies.len(),
+            ratio,
+            current_ratio,
+            installed,
+        })
+    }
+
+    /// The newest plain bodies of every partition that are long enough to be compressed.
+    async fn sample_bodies(
+        &self,
+        topic: &str,
+        options: &TopicOptions,
+        samples: usize,
+    ) -> Result<Vec<Bytes>> {
+        let cache = DictionaryCache::new(self.connection(), self.keys(), topic);
+        let mut shared = self.connection().shared();
+        let per_partition = samples.div_ceil(options.partitions as usize);
+        let mut bodies = Vec::new();
+        for partition in 0..options.partitions {
+            let key = self
+                .keys()
+                .stream(topic, partition, options.co_locate_partitions);
+            let reply: Value = redis::cmd("XREVRANGE")
+                .arg(&key)
+                .arg("+")
+                .arg("-")
+                .arg("COUNT")
+                .arg(per_partition)
+                .query_async(&mut shared)
+                .await?;
+            let entries = parse_entry_list(reply, false)?;
+            cache.ensure(needed_dictionaries(&entries)).await?;
+            for entry in entries {
+                let msg = codec::decode_with(
+                    StreamId::MIN,
+                    partition,
+                    entry.fields,
+                    codec::CODEC_VERSION,
+                    |id| cache.get(id),
+                )?;
+                if msg.body().len() >= compression::MIN_BODY_LEN {
+                    bodies.push(Bytes::copy_from_slice(msg.body()));
+                }
+            }
+        }
+        Ok(bodies)
+    }
+}
+
+/// Written bytes over plain bytes.
+fn ratio(encoder: &Encoder, bodies: &[&[u8]]) -> Result<f64> {
+    let (mut plain, mut written) = (0_usize, 0_usize);
+    for body in bodies {
+        plain += body.len();
+        written += encoder.compress(body)?.map_or(body.len(), |f| f.len());
+    }
+    #[allow(clippy::cast_precision_loss, reason = "a ratio of sampled byte counts")]
+    Ok(written as f64 / plain.max(1) as f64)
+}
