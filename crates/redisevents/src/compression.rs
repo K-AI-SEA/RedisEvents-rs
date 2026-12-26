@@ -41,6 +41,10 @@ pub fn frame_dictionary_id(frame: &[u8]) -> Option<u32> {
     zstd_safe::get_dict_id_from_frame(frame).map(std::num::NonZeroU32::get)
 }
 
+fn is_stored_under_its_id(dictionary: &[u8], field: &str) -> bool {
+    zstd_safe::get_dict_id_from_dict(dictionary).is_some_and(|id| id.to_string() == field)
+}
+
 /// A dictionary prepared for reading. Preparing one costs far more than expanding a body.
 pub struct Dictionary(Mutex<Decompressor<'static>>);
 
@@ -122,13 +126,17 @@ impl Encoder {
         if body.len() < MIN_BODY_LEN || body.len() > MAX_BODY_LEN {
             return Ok(None);
         }
-        let frame = self
-            .0
+        let frame = self.frame(body)?;
+        Ok((frame.len() < body.len()).then_some(frame))
+    }
+
+    /// `body` as one frame, whatever its size and whether or not that is smaller.
+    pub(crate) fn frame(&self, body: &[u8]) -> Result<Vec<u8>> {
+        self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .compress(body)
-            .map_err(|e| codec_error("could not compress an entry body", e))?;
-        Ok((frame.len() < body.len()).then_some(frame))
+            .map_err(|e| codec_error("could not compress an entry body", e))
     }
 }
 
@@ -149,7 +157,8 @@ pub(crate) fn encode<'a>(
 /// dictionary, re-reading both every [`REFRESH`].
 #[derive(Debug)]
 pub(crate) struct TopicCompressor {
-    meta_key: String,
+    /// `None` for values, which have no topic version to stamp.
+    meta_key: Option<String>,
     dictionaries_key: String,
     state: Mutex<Option<WriterState>>,
 }
@@ -165,8 +174,16 @@ struct WriterState {
 impl TopicCompressor {
     pub(crate) fn new(keys: &Keys, topic: &str) -> Self {
         Self {
-            meta_key: keys.topic_meta(topic),
+            meta_key: Some(keys.topic_meta(topic)),
             dictionaries_key: keys.dictionaries(topic),
+            state: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn for_values(dictionaries_key: String) -> Self {
+        Self {
+            meta_key: None,
+            dictionaries_key,
             state: Mutex::new(None),
         }
     }
@@ -203,12 +220,14 @@ impl TopicCompressor {
 
     async fn load(&self, conn: &Connection, known: Option<&WriterState>) -> Result<WriterState> {
         let mut shared = conn.shared();
-        let _: i64 = redis::cmd("HSET")
-            .arg(&self.meta_key)
-            .arg("v")
-            .arg(CODEC_VERSION_COMPRESSED)
-            .query_async(&mut shared)
-            .await?;
+        if let Some(meta_key) = &self.meta_key {
+            let _: i64 = redis::cmd("HSET")
+                .arg(meta_key)
+                .arg("v")
+                .arg(CODEC_VERSION_COMPRESSED)
+                .query_async(&mut shared)
+                .await?;
+        }
         let current: Option<String> = redis::cmd("HGET")
             .arg(&self.dictionaries_key)
             .arg(CURRENT_FIELD)
@@ -223,6 +242,13 @@ impl TopicCompressor {
                 .await?;
             if bytes.is_none() {
                 tracing::warn!(key = %self.dictionaries_key, id, "Streams: the current compression dictionary is missing; compressing without one.");
+            }
+            if bytes
+                .as_deref()
+                .is_some_and(|b| !is_stored_under_its_id(b, id))
+            {
+                tracing::warn!(key = %self.dictionaries_key, id, "Streams: the current compression dictionary does not carry its field name as its id; compressing without one.");
+                bytes = None;
             }
         }
         let id = current.filter(|_| bytes.is_some());
@@ -248,9 +274,13 @@ pub(crate) struct DictionaryCache {
 
 impl DictionaryCache {
     pub(crate) fn new(conn: &Connection, keys: &Keys, topic: &str) -> Self {
+        Self::with_key(conn, keys.dictionaries(topic))
+    }
+
+    pub(crate) fn with_key(conn: &Connection, key: String) -> Self {
         Self {
             conn: conn.shared(),
-            key: keys.dictionaries(topic),
+            key,
             known: Arc::default(),
         }
     }
@@ -279,7 +309,7 @@ impl DictionaryCache {
                 .query_async(&mut self.conn.clone())
                 .await?;
             let Some(bytes) = bytes else {
-                tracing::error!(key = %self.key, id, "Streams: an entry needs a compression dictionary that is not there; the partition is blocked until it is restored or the position is reset.");
+                tracing::error!(key = %self.key, id, "Streams: a compression dictionary that is needed is not there; what was compressed with it cannot be read until it is restored.");
                 return Err(Error::transport(format!(
                     "Compression dictionary {id} is not in '{}'. Entries compressed with it cannot be read.",
                     self.key

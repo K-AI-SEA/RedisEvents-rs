@@ -319,3 +319,23 @@ none). The library never deletes one.
 
 `vectors/zstd.json` holds frames every implementation MUST expand. Frame bytes may differ between zstd
 builds, so writers are not checked byte for byte.
+
+## 15. Value compression
+*Source: `Values/ValueCodec.cs`*
+
+For ordinary string and hash field values, not stream entries: no field, type or topic version changes.
+
+- A compressed value is exactly one zstd frame, level 3, declaring a content size of at most 16 MiB.
+  Anything that does not start with `28 B5 2F FD` is a plain value.
+- A reader MUST treat bytes starting with the magic as compressed, and MUST report an error, never a
+  missing value, when the frame is truncated, followed by other bytes, over the limit, or names a
+  dictionary that is not there.
+- A writer stores a value plain when it is under 64 bytes, over 16 MiB, or would not get smaller.
+- A writer MUST frame a value that starts with the magic, even when that is larger and even with
+  compression off. Every write to a compressed key family goes through the codec.
+- Dictionaries are in the hash `zv:{name}` on the values' store, laid out as `zd:{topic}` is (§14):
+  field `<dictId>` holds the bytes, `current` the id writers use, reread every 60 s. `{name}` starts with
+  the environment. They are never deleted and have no TTL.
+- A writer MUST NOT use a dictionary whose own id is not the field it is stored under.
+
+`vectors/values.json` holds values every implementation MUST read, and frames it MUST refuse.

@@ -17,6 +17,7 @@ pub mod positions;
 pub mod producer;
 #[cfg(feature = "testing")]
 pub mod testing;
+pub mod values;
 pub mod wire;
 
 pub use connection::Connection;

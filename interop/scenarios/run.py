@@ -334,6 +334,43 @@ def dictionary(ctx: Ctx):
     check(len(got) == 505 and got[-1]["body_b64"] == b64(f"{body}|a|4"), "bodies differ")
 
 
+# The value codec (WIRE.md section 15): "producer" writes a value, "consumer" reads it.
+def _value(ctx: Ctx, name: str, body: str, *extra: str) -> bytes:
+    key = f"{ctx.prefix}value:{name}"
+    ctx.p.run("value-set", "--name", name, "--key", key, "--body-b64", b64(body), *extra)
+    stored = ctx.redis.call("GET", key)
+    _, [got] = ctx.c.run("value-get", "--name", name, "--key", key)
+    check(got["body_b64"] == b64(body), "values differ")
+    return stored
+
+
+@scenario("compressed_values")
+def compressed_values(ctx: Ctx):
+    body = "the same words again and again " * 20
+    stored = _value(ctx, ctx.topic("value"), body, "--compress")
+    check(stored.startswith(bytes.fromhex("28b52ffd")) and len(stored) < len(body), "value was not compressed")
+    check(_value(ctx, ctx.topic("value-plain"), body) == body.encode(), "plain value was changed")
+
+
+@scenario("compressed_values_with_a_dictionary")
+def compressed_values_dictionary(ctx: Ctx):
+    # There is no value trainer yet: train on a topic and install the same bytes for the value name.
+    topic, name = ctx.topic("vdict"), ctx.topic("value-dict")
+    body = json.dumps({"market": "win", "source": "exchange-feed", "status": "open",
+                       "selections": [{"name": f"runner {i}", "price": i * 1.5} for i in range(6)]})
+    _compressed(ctx, topic, 500, body)
+    _, [trained] = ctx.p.run("train-dictionary", "--topic", topic, "--partitions", "1")
+    check(trained["installed"], f"dictionary not installed: {trained}")
+    ident = str(trained["dictionaryId"])
+    dictionary = ctx.redis.hgetall(f"{ctx.prefix}zd:{{{topic}}}")[ident]
+    key = f"{ctx.prefix}zv:{{{name}}}"
+    ctx.redis.call("HSET", key, ident, dictionary)
+    plain = _value(ctx, name, body, "--compress")
+    ctx.redis.call("HSET", key, "current", ident)
+    with_dictionary = _value(ctx, name, body, "--compress")
+    check(len(with_dictionary) < len(plain), "the dictionary was not used")
+
+
 @scenario("positions_resume")
 def resume(ctx: Ctx):
     topic = ctx.topic("resume")
