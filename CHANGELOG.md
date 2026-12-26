@@ -12,6 +12,11 @@ and the crates follow [Semantic Versioning](https://semver.org/).
 - `StreamAdmin::train_dictionary`; dictionaries in `<prefix>zd:{topic}`.
 - Breaking: `TopicOptions` and `EntryFields` have new fields (`compression`, `compressed`).
 
+### Added: listing and switching dictionaries
+
+- `StreamAdmin::list_dictionaries`, `stop_using_dictionary` and `use_dictionary`; `redisevents-train --list`, `--off`
+  and `--use <id>`. None deletes a dictionary.
+
 ### Added: `redisevents-train`, and measuring a dictionary without installing it
 
 - `StreamAdmin::measure_dictionary`, and the `redisevents-train` binary (`--dry-run`) over it and `train_dictionary`.

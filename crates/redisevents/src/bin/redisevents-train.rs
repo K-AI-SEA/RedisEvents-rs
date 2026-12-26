@@ -1,4 +1,4 @@
-//! Trains a topic's zstd dictionary (`WIRE.md` §14) and prints what it gains.
+//! Trains a topic's zstd dictionary (`WIRE.md` §14), and lists or switches the stored ones.
 //!
 //! `REDIS_URL`, `STREAMS_KEY_PREFIX` and `STREAMS_HASH_TAG` are read as the services read them.
 
@@ -9,26 +9,45 @@ use redisevents::admin::dictionary::TrainOptions;
 use redisevents::admin::stream_admin::StreamAdmin;
 use redisevents::wire::keys::Keys;
 
-const USAGE: &str = "usage: redisevents-train --topic <name> [--dry-run] [--url <redis url>] [--samples <n>] [--max-size <bytes>]
+const USAGE: &str = "usage: redisevents-train --topic <name> [--dry-run | --list | --off | --use <id>] [--url <redis url>] [--samples <n>] [--max-size <bytes>]
+  (none)      train, and install the dictionary if it is better
   --dry-run   measure only; install nothing
+  --list      show the stored dictionaries
+  --off       write plain zstd; keeps every dictionary
+  --use <id>  write with a stored dictionary
   --url       default: $REDIS_URL, else redis://127.0.0.1:6379";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Train,
+    DryRun,
+    List,
+    Off,
+    Use(u32),
+}
 
 #[derive(Debug)]
 struct Args {
     topic: String,
     url: String,
-    dry_run: bool,
+    action: Action,
     train: TrainOptions,
 }
 
 fn parse(mut args: impl Iterator<Item = String>, url: Option<String>) -> Result<Args, String> {
     let mut topic = None;
     let mut url = url.unwrap_or_else(|| "redis://127.0.0.1:6379".to_owned());
-    let mut dry_run = false;
+    let mut actions = Vec::new();
     let mut train = TrainOptions::default();
     while let Some(flag) = args.next() {
-        if flag == "--dry-run" {
-            dry_run = true;
+        let action = match flag.as_str() {
+            "--dry-run" => Some(Action::DryRun),
+            "--list" => Some(Action::List),
+            "--off" => Some(Action::Off),
+            _ => None,
+        };
+        if let Some(action) = action {
+            actions.push(action);
             continue;
         }
         let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -42,22 +61,44 @@ fn parse(mut args: impl Iterator<Item = String>, url: Option<String>) -> Result<
             "--url" => url = value,
             "--samples" => train.samples = number()?,
             "--max-size" => train.max_size = number()?,
+            "--use" => actions.push(Action::Use(
+                value
+                    .parse()
+                    .map_err(|_| format!("--use: '{value}' is not a dictionary id"))?,
+            )),
             _ => return Err(format!("unknown option {flag}")),
         }
     }
     let topic = topic.ok_or("--topic is required")?;
+    if actions.len() > 1 {
+        return Err("give only one of --dry-run, --list, --off, --use".to_owned());
+    }
+    let action = actions.first().copied().unwrap_or(Action::Train);
     Ok(Args {
         topic,
         url,
-        dry_run,
+        action,
         train,
     })
 }
 
 async fn run(args: Args) -> redisevents::Result<()> {
     let admin = StreamAdmin::new(Connection::connect(&args.url).await?, Keys::from_env());
+    match args.action {
+        Action::List => return list(&admin, &args.topic).await,
+        Action::Off => {
+            admin.stop_using_dictionary(&args.topic).await?;
+            return list(&admin, &args.topic).await;
+        }
+        Action::Use(id) => {
+            admin.use_dictionary(&args.topic, id).await?;
+            return list(&admin, &args.topic).await;
+        }
+        Action::Train | Action::DryRun => {}
+    }
+    let dry_run = args.action == Action::DryRun;
     let layout = admin.read_topic_layout(&args.topic).await?;
-    let report = if args.dry_run {
+    let report = if dry_run {
         admin
             .measure_dictionary(&args.topic, &layout, &args.train)
             .await?
@@ -75,12 +116,29 @@ async fn run(args: Args) -> redisevents::Result<()> {
     println!("new dictionary     {:.1}% of plain", report.ratio * 100.0);
     let outcome = if report.installed {
         format!("installed as dictionary {}", report.dictionary_id)
-    } else if args.dry_run {
+    } else if dry_run {
         "dry run, nothing changed".to_owned()
     } else {
         "not installed: no better than what writers use now".to_owned()
     };
     println!("result             {outcome}");
+    Ok(())
+}
+
+async fn list(admin: &StreamAdmin, topic: &str) -> redisevents::Result<()> {
+    let stored = admin.list_dictionaries(topic).await?;
+    println!("topic              {topic}");
+    for id in &stored.ids {
+        let mark = if stored.current == Some(*id) {
+            "  (current)"
+        } else {
+            ""
+        };
+        println!("dictionary         {id}{mark}");
+    }
+    if stored.current.is_none() {
+        println!("writers use        zstd without a dictionary");
+    }
     Ok(())
 }
 
@@ -123,11 +181,15 @@ mod tests {
     fn options_are_read_and_the_rest_default() {
         let parsed = args("--topic a:b --dry-run --samples 500").expect("parses");
         assert_eq!(
-            (parsed.topic.as_str(), parsed.dry_run, parsed.train.samples),
-            ("a:b", true, 500)
+            (parsed.topic.as_str(), parsed.action, parsed.train.samples),
+            ("a:b", Action::DryRun, 500)
         );
         assert_eq!(parsed.train.max_size, TrainOptions::default().max_size);
-        assert!(!args("--topic a").expect("parses").dry_run);
+        assert_eq!(args("--topic a").expect("parses").action, Action::Train);
+        assert_eq!(
+            args("--topic a --use 7").expect("parses").action,
+            Action::Use(7)
+        );
     }
 
     #[test]
@@ -135,5 +197,6 @@ mod tests {
         assert!(args("--dry-run").is_err());
         assert!(args("--topic a --samples many").is_err());
         assert!(args("--topic a --install yes").is_err());
+        assert!(args("--topic a --off --list").is_err());
     }
 }

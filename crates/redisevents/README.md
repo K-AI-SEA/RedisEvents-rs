@@ -568,6 +568,17 @@ cargo install --git https://github.com/K-AI-SEA/RedisEvents-rs redisevents --bin
 redisevents-train --url redis://127.0.0.1:6379 --topic feed.prices --dry-run
 ```
 
+To stop using a dictionary, or go back to an earlier one, switch the current one. Writers follow
+within a minute, and entries already written stay readable because no dictionary is deleted:
+
+```sh
+redisevents-train --topic feed.prices --list
+redisevents-train --topic feed.prices --off          # plain zstd
+redisevents-train --topic feed.prices --use 1162507541
+```
+
+Never `DEL` the key to switch a dictionary off: entries written with it could no longer be read.
+
 Retrain after a schema change. Dictionaries live in `zd:{topic}` and are never deleted by the library:
 delete the key only together with the topic's streams, and restart its writers. A dictionary holds
 fragments of real messages. State streams are never compressed. See `WIRE.md` section 14 for rollback.
