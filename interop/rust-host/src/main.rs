@@ -29,6 +29,7 @@ use redisevents::producer::{
     BufferedPublisher, BufferedStreamPublisher, Condition, Outbox, OutboxPublish, PublishOptions,
     Publisher, StreamPublisher,
 };
+use redisevents::values::{ValueCodec, ValueCompression};
 use redisevents::wire::{Keys, StreamId};
 use redisevents::{
     BatchHandler, HandleResult, Json, Message, PartitionContext, PublisherExt, StreamMsg,
@@ -180,6 +181,24 @@ enum Verb {
         topic: String,
         #[arg(long, default_value_t = 1)]
         partitions: u32,
+    },
+    /// Encode a value with the value codec and `SET` it.
+    ValueSet {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        body_b64: String,
+        #[arg(long)]
+        compress: bool,
+    },
+    /// `GET` a value and print it decoded.
+    ValueGet {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        key: String,
     },
     /// Print the `m:{topic}` meta hash.
     Meta {
@@ -590,6 +609,67 @@ fn run_outbox_race(
     }
 }
 
+fn run_value_set(
+    redis: Option<&str>,
+    name: &str,
+    key: &str,
+    body_b64: &str,
+    compress: bool,
+) -> ExitCode {
+    let body = match STANDARD.decode(body_b64) {
+        Ok(body) => body,
+        Err(e) => return fail("FormatException", &e.to_string(), 1),
+    };
+    let url = redis_url(redis);
+    let compression = if compress {
+        ValueCompression::Zstd
+    } else {
+        ValueCompression::None
+    };
+    let result = run(async {
+        let conn = Connection::connect(&url).await?;
+        let stored = ValueCodec::new(&conn, name, compression)
+            .encode(&body)
+            .await?;
+        let _: () = redis::cmd("SET")
+            .arg(key)
+            .arg(stored.as_ref())
+            .query_async(&mut conn.shared())
+            .await?;
+        Ok(())
+    });
+    match result {
+        Ok(()) => {
+            println!("{}", serde_json::json!({"event": "done"}));
+            ExitCode::SUCCESS
+        }
+        Err(code) => code,
+    }
+}
+
+fn run_value_get(redis: Option<&str>, name: &str, key: &str) -> ExitCode {
+    let url = redis_url(redis);
+    let result = run(async {
+        let conn = Connection::connect(&url).await?;
+        let stored: Vec<u8> = redis::cmd("GET")
+            .arg(key)
+            .query_async(&mut conn.shared())
+            .await?;
+        let codec = ValueCodec::new(&conn, name, ValueCompression::None);
+        Ok(codec.decode(&stored).await?.into_owned())
+    });
+    match result {
+        Ok(value) => {
+            println!(
+                "{}",
+                serde_json::json!({"event": "value", "body_b64": STANDARD.encode(value)})
+            );
+            ExitCode::SUCCESS
+        }
+        Err(code) => code,
+    }
+}
+
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -603,6 +683,13 @@ fn main() -> ExitCode {
     match &cli.verb {
         Verb::Publish(args) => run_publish(redis, args),
         Verb::Meta { topic } => run_meta(redis, topic),
+        Verb::ValueSet {
+            name,
+            key,
+            body_b64,
+            compress,
+        } => run_value_set(redis, name, key, body_b64, *compress),
+        Verb::ValueGet { name, key } => run_value_get(redis, name, key),
         Verb::CompressionSupport => ExitCode::SUCCESS,
         Verb::TrainDictionary { topic, partitions } => run_train(redis, topic, *partitions),
         Verb::AdminReset {

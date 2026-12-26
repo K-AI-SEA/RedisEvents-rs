@@ -91,6 +91,8 @@ internal static class Cli
             "positions" => await Positions(a),
             "admin-reset" => await AdminReset(a),
             "meta" => await Meta(a),
+            "value-set" => await ValueSet(a),
+            "value-get" => await ValueGet(a),
             "compression-support" => CompressionSupport(),
             "train-dictionary" => await TrainDictionary(a),
             "publish-typed" => await PublishTyped(a),
@@ -529,6 +531,43 @@ internal static class Cli
     }
 
     // Exit 3 makes the runner skip a compression scenario for a RedisEvents that cannot read compressed topics.
+    // By reflection, so the host still builds against a package without the value codec.
+    private static object? NewValueCodec(IConnectionMultiplexer redis, string name, bool compress)
+    {
+        var type = typeof(StreamAdmin).Assembly.GetType("RedisEvents.Values.ValueCodec");
+        if (type is null)
+        {
+            Emit(new() { ["event"] = "not_implemented", ["what"] = "RedisEvents.Values.ValueCodec" });
+            return null;
+        }
+
+        var compression = type.GetConstructors().Single().GetParameters()[2].ParameterType;
+        return Activator.CreateInstance(type, redis, name, Enum.Parse(compression, compress ? "Zstd" : "None"));
+    }
+
+    private static async Task<ReadOnlyMemory<byte>> Codec(object codec, string method, ReadOnlyMemory<byte> value) =>
+        await (ValueTask<ReadOnlyMemory<byte>>)codec.GetType().GetMethod(method)!.Invoke(codec, [value])!;
+
+    private static async Task<int> ValueSet(Args a)
+    {
+        using var redis = (ConnectionMultiplexer)await Connect(a);
+        if (NewValueCodec(redis, a.Req("name"), a.Flag("compress")) is not { } codec) return 3;
+        var stored = await Codec(codec, "EncodeAsync", Convert.FromBase64String(a.Req("body-b64")));
+        await redis.GetDatabase().StringSetAsync(a.Req("key"), stored);
+        Emit(new() { ["event"] = "done" });
+        return 0;
+    }
+
+    private static async Task<int> ValueGet(Args a)
+    {
+        using var redis = (ConnectionMultiplexer)await Connect(a);
+        if (NewValueCodec(redis, a.Req("name"), compress: false) is not { } codec) return 3;
+        byte[] stored = (await redis.GetDatabase().StringGetAsync(a.Req("key")))!;
+        var value = await Codec(codec, "DecodeAsync", stored);
+        Emit(new() { ["event"] = "value", ["body_b64"] = Convert.ToBase64String(value.Span) });
+        return 0;
+    }
+
     private static int CompressionSupport() => typeof(TopicOptions).GetProperty("Compression") is null ? 3 : 0;
 
     private static async Task<int> TrainDictionary(Args a)
