@@ -52,7 +52,86 @@ pub struct TrainReport {
     pub installed: bool,
 }
 
+/// A topic's stored dictionaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Dictionaries {
+    /// Every stored id, ascending.
+    pub ids: Vec<u32>,
+    /// The one writers compress with; `None` is plain zstd.
+    pub current: Option<u32>,
+}
+
 impl StreamAdmin {
+    /// The dictionaries stored for `topic`.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] for a blank topic; [`Error::Redis`].
+    pub async fn list_dictionaries(&self, topic: &str) -> Result<Dictionaries> {
+        let key = self.dictionaries_key(topic)?;
+        let fields: Vec<String> = redis::cmd("HKEYS")
+            .arg(&key)
+            .query_async(&mut self.connection().shared())
+            .await?;
+        let current: Option<String> = redis::cmd("HGET")
+            .arg(&key)
+            .arg(CURRENT_FIELD)
+            .query_async(&mut self.connection().shared())
+            .await?;
+        let mut ids: Vec<u32> = fields.iter().filter_map(|f| f.parse().ok()).collect();
+        ids.sort_unstable();
+        Ok(Dictionaries {
+            ids,
+            current: current.and_then(|id| id.parse().ok()),
+        })
+    }
+
+    /// Makes writers use plain zstd, within [`compression::REFRESH`]. Every dictionary stays, so
+    /// entries already written with one are still read.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] for a blank topic; [`Error::Redis`].
+    pub async fn stop_using_dictionary(&self, topic: &str) -> Result<()> {
+        let _: i64 = redis::cmd("HDEL")
+            .arg(self.dictionaries_key(topic)?)
+            .arg(CURRENT_FIELD)
+            .query_async(&mut self.connection().shared())
+            .await?;
+        Ok(())
+    }
+
+    /// Makes a stored dictionary the one writers use.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] for a blank topic or an id that is not stored; [`Error::Redis`].
+    pub async fn use_dictionary(&self, topic: &str, id: u32) -> Result<()> {
+        let key = self.dictionaries_key(topic)?;
+        let stored: bool = redis::cmd("HEXISTS")
+            .arg(&key)
+            .arg(id)
+            .query_async(&mut self.connection().shared())
+            .await?;
+        if !stored {
+            return Err(Error::invalid_argument(format!(
+                "'{key}' holds no dictionary {id}; nothing was changed."
+            )));
+        }
+        let _: i64 = redis::cmd("HSET")
+            .arg(&key)
+            .arg(CURRENT_FIELD)
+            .arg(id)
+            .query_async(&mut self.connection().shared())
+            .await?;
+        Ok(())
+    }
+
+    fn dictionaries_key(&self, topic: &str) -> Result<String> {
+        if topic.trim().is_empty() {
+            return Err(Error::invalid_argument("A topic name is required."));
+        }
+        Ok(self.keys().dictionaries(topic))
+    }
+
     /// Trains a dictionary from the newest entries of `topic` and makes it current if it beats what
     /// writers use now. Writers pick it up within [`compression::REFRESH`]. Old dictionaries stay.
     ///

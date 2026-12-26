@@ -268,3 +268,35 @@ async fn measuring_reports_the_gain_and_installs_nothing() {
         .expect("exists");
     assert!(!exists);
 }
+
+#[tokio::test]
+async fn switching_the_dictionary_off_and_on_keeps_it() {
+    let redis = require_redis!();
+    let topic = redis.new_topic("zstd-switch");
+    let bodies: Vec<Bytes> = (0..1000).map(json).collect();
+    publisher(redis, &topic, zstd(1))
+        .await
+        .publish_batch("k", &bodies, MESSAGE_TYPE, &PublishOptions::new())
+        .await
+        .expect("seed");
+    let admin = StreamAdmin::new(redis.connect().await, redis.keys());
+    let report = admin
+        .train_dictionary(&topic, &zstd(1), &TrainOptions::default())
+        .await
+        .expect("train");
+    let id = report.dictionary_id;
+
+    admin.stop_using_dictionary(&topic).await.expect("off");
+    let off = admin.list_dictionaries(&topic).await.expect("list");
+    assert_eq!((off.ids.clone(), off.current), (vec![id], None));
+
+    admin.use_dictionary(&topic, id).await.expect("on");
+    let on = admin.list_dictionaries(&topic).await.expect("list");
+    assert_eq!(on.current, Some(id));
+
+    let err = admin
+        .use_dictionary(&topic, id.wrapping_add(1))
+        .await
+        .expect_err("unknown id");
+    assert!(matches!(err, Error::InvalidArgument(_)));
+}

@@ -309,6 +309,7 @@ has removed every `z` entry, set `v` back to `1` by hand.
 field `current` the id writers use. The frame header's dictionary id names the dictionary (absent or 0:
 none). The library never deletes one.
 
+- Switching off removes only `current` (`HDEL`); the dictionaries stay, for the entries written with them.
 - A writer reads `current` before its first compressed write and every 60 s. No `current`, or one whose
   dictionary is missing, means plain zstd. A failed refresh keeps the last one.
 - A reader caches by id and fetches an unknown id before delivering the batch.
