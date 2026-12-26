@@ -583,6 +583,21 @@ Retrain after a schema change. Dictionaries live in `zd:{topic}` and are never d
 delete the key only together with the topic's streams, and restart its writers. A dictionary holds
 fragments of real messages. State streams are never compressed. See `WIRE.md` section 14 for rollback.
 
+### Ordinary values
+
+`values::ValueCodec` compresses the string and hash field values you write yourself (`WIRE.md` section 15). Every
+reader of a key family decodes before any writer compresses, and every write to it goes through the codec.
+`redisevents-values` manages one family's dictionaries and rewrites what is already stored:
+
+```sh
+cargo install --git https://github.com/K-AI-SEA/RedisEvents-rs redisevents --bin redisevents-values
+redisevents-values train   --name dev:event:market --pattern 'dev:event:market:market:*'
+redisevents-values rewrite --name dev:event:market --pattern 'dev:event:market:market:*'
+```
+
+To go back, set the writers to `none`, run `rewrite --off`, and only then roll back an image that cannot decode.
+
+
 ## Typed messages
 
 The calls above take bytes and a type string. When a topic carries one Rust type, implement

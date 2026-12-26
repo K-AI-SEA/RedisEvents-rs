@@ -68,13 +68,16 @@ impl StreamAdmin {
     /// # Errors
     /// [`Error::InvalidArgument`] for a blank topic; [`Error::Redis`].
     pub async fn list_dictionaries(&self, topic: &str) -> Result<Dictionaries> {
-        let key = self.dictionaries_key(topic)?;
+        self.list_at(&self.dictionaries_key(topic)?).await
+    }
+
+    pub(super) async fn list_at(&self, key: &str) -> Result<Dictionaries> {
         let fields: Vec<String> = redis::cmd("HKEYS")
-            .arg(&key)
+            .arg(key)
             .query_async(&mut self.connection().shared())
             .await?;
         let current: Option<String> = redis::cmd("HGET")
-            .arg(&key)
+            .arg(key)
             .arg(CURRENT_FIELD)
             .query_async(&mut self.connection().shared())
             .await?;
@@ -92,8 +95,12 @@ impl StreamAdmin {
     /// # Errors
     /// [`Error::InvalidArgument`] for a blank topic; [`Error::Redis`].
     pub async fn stop_using_dictionary(&self, topic: &str) -> Result<()> {
+        self.stop_at(&self.dictionaries_key(topic)?).await
+    }
+
+    pub(super) async fn stop_at(&self, key: &str) -> Result<()> {
         let _: i64 = redis::cmd("HDEL")
-            .arg(self.dictionaries_key(topic)?)
+            .arg(key)
             .arg(CURRENT_FIELD)
             .query_async(&mut self.connection().shared())
             .await?;
@@ -105,9 +112,12 @@ impl StreamAdmin {
     /// # Errors
     /// [`Error::InvalidArgument`] for a blank topic or an id that is not stored; [`Error::Redis`].
     pub async fn use_dictionary(&self, topic: &str, id: u32) -> Result<()> {
-        let key = self.dictionaries_key(topic)?;
+        self.use_at(&self.dictionaries_key(topic)?, id).await
+    }
+
+    pub(super) async fn use_at(&self, key: &str, id: u32) -> Result<()> {
         let stored: bool = redis::cmd("HEXISTS")
-            .arg(&key)
+            .arg(key)
             .arg(id)
             .query_async(&mut self.connection().shared())
             .await?;
@@ -117,7 +127,7 @@ impl StreamAdmin {
             )));
         }
         let _: i64 = redis::cmd("HSET")
-            .arg(&key)
+            .arg(key)
             .arg(CURRENT_FIELD)
             .arg(id)
             .query_async(&mut self.connection().shared())
@@ -193,48 +203,12 @@ impl StreamAdmin {
             .get();
 
         let key = self.keys().dictionaries(topic);
-        let mut shared = self.connection().shared();
-        let current: Option<String> = redis::cmd("HGET")
-            .arg(&key)
-            .arg(CURRENT_FIELD)
-            .query_async(&mut shared)
-            .await?;
-        let in_use: Option<Vec<u8>> = match &current {
-            Some(id) => {
-                redis::cmd("HGET")
-                    .arg(&key)
-                    .arg(id)
-                    .query_async(&mut shared)
-                    .await?
-            }
-            None => None,
-        };
+        let in_use = self.current_at(&key).await?;
         let ratio = ratio(&Encoder::new(Some(&dictionary))?, &held_out)?;
         let current_ratio = self::ratio(&Encoder::new(in_use.as_deref())?, &held_out)?;
         let installed = install && ratio < current_ratio;
         if installed {
-            let _: i64 = redis::cmd("HSETNX")
-                .arg(&key)
-                .arg(dictionary_id)
-                .arg(&dictionary)
-                .query_async(&mut shared)
-                .await?;
-            let stored: Vec<u8> = redis::cmd("HGET")
-                .arg(&key)
-                .arg(dictionary_id)
-                .query_async(&mut shared)
-                .await?;
-            if stored != dictionary {
-                return Err(Error::transport(format!(
-                    "'{key}' already holds a different dictionary under id {dictionary_id}; nothing was changed. Sample again later."
-                )));
-            }
-            let _: i64 = redis::cmd("HSET")
-                .arg(&key)
-                .arg(CURRENT_FIELD)
-                .arg(dictionary_id)
-                .query_async(&mut shared)
-                .await?;
+            self.install_at(&key, dictionary_id, &dictionary).await?;
         }
         Ok(TrainReport {
             dictionary_id,
@@ -243,6 +217,44 @@ impl StreamAdmin {
             current_ratio,
             installed,
         })
+    }
+
+    /// The bytes of the dictionary writers use now.
+    pub(super) async fn current_at(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let mut shared = self.connection().shared();
+        let current: Option<String> = redis::cmd("HGET")
+            .arg(key)
+            .arg(CURRENT_FIELD)
+            .query_async(&mut shared)
+            .await?;
+        let Some(id) = current else { return Ok(None) };
+        Ok(redis::cmd("HGET")
+            .arg(key)
+            .arg(id)
+            .query_async(&mut shared)
+            .await?)
+    }
+
+    /// Stores `dictionary` and makes it current; refuses an id already taken by other bytes.
+    pub(super) async fn install_at(&self, key: &str, id: u32, dictionary: &[u8]) -> Result<()> {
+        let mut shared = self.connection().shared();
+        let _: i64 = redis::cmd("HSETNX")
+            .arg(key)
+            .arg(id)
+            .arg(dictionary)
+            .query_async(&mut shared)
+            .await?;
+        let stored: Vec<u8> = redis::cmd("HGET")
+            .arg(key)
+            .arg(id)
+            .query_async(&mut shared)
+            .await?;
+        if stored != dictionary {
+            return Err(Error::transport(format!(
+                "'{key}' already holds a different dictionary under id {id}; nothing was changed. Sample again later."
+            )));
+        }
+        self.use_at(key, id).await
     }
 
     /// The newest plain bodies of every partition that are long enough to be compressed.

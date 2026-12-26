@@ -7,6 +7,9 @@ and the crates follow [Semantic Versioning](https://semver.org/).
 
 ### Added: compressing ordinary Redis values
 
+- `redisevents-values` (and the `StreamAdmin` methods behind it): list, switch, train and `rewrite` the
+  dictionaries and stored values of one key family. `rewrite` keeps TTLs, leaves a value that changed under it,
+  and `--off` restores plain values. It needs Redis 8 for hash fields.
 - `values::ValueCodec` (`encode` / `decode`) with `ValueCompression` (`none` default, `zstd`), and
   `Keys::value_dictionaries` for `<prefix>zv:{name}` (`wire-spec/WIRE.md` section 15). Readers ship before writers.
 
