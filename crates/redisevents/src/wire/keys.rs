@@ -145,6 +145,12 @@ impl Keys {
         format!("{}zd:{}", self.prefix, self.tag(topic))
     }
 
+    /// Dictionaries of compressed values (not stream bodies): `<prefix>zv:{name}`.
+    #[must_use]
+    pub fn value_dictionaries(&self, name: &str) -> String {
+        format!("{}zv:{}", self.prefix, self.tag(name))
+    }
+
     /// State stream (outbox / event sourcing): `<prefix>{topic}:state:<name>`.
     #[must_use]
     pub fn state(&self, topic: &str, name: &str) -> String {
